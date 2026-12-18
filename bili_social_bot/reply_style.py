@@ -64,7 +64,26 @@ def clock_context(received=None, now=None):
     return ctx
 
 
-def guidance(text, *, exchanges=0, corrected=False, previous=''):
+_LONG = re.compile(r'详细(?:一点|点|说|讲|解释|分析)|展开(?:说|讲)|细说|长评|一步步|具体步骤')
+_STYLE_FEEDBACK = re.compile(r'^(?:恋恋[，, ]*)?(?:你(?:刚才|上次|这次)?(?:说得|说的|回得|回答得|回复得)?)?(?:太啰嗦|太长了|别复读|别再重复|别总问|少点套话|别老反问|别那么官方|别像客服|别卖萌|说人话|说短点|简短点|说重点)')
+_LIGHT_TEASE = re.compile(r'^(?:恋恋|小恋|你)(?:是个?|真是个?|就是个?|这个|是只)?(?:小笨蛋|笨蛋|小傻瓜|小坏蛋)[呀啊啦嘛~～！!嘿哈]*$')
+_IRONY = re.compile(r'(?:可真|真是|不愧是|好一个|谢谢你啊).{0,18}(?:又|还得|居然|害|输|挂|迟到|翻车|没了|倒霉|白忙|[🙃😅])')
+
+
+def explicit_style(text):
+    value = str(text or '').strip()
+    if _LONG.search(value) or not _STYLE_FEEDBACK.search(value):
+        return ''
+    if re.search('反问|别总问',value):
+        return 'no_question'
+    if re.search('复读|重复',value):
+        return 'no_echo'
+    if re.search('客服|官方|卖萌|说人话',value):
+        return 'plain'
+    return 'brief'
+
+
+def guidance(text, *, exchanges=0, corrected=False, previous='', feedback='', short_exchange=False):
     kind = intent(text)
     rule = {
         'correction':'只处理被指出的一处错误，承认不确定，不引申设定、亲属关系或新身份，不擅自把纠正当成事实。',
@@ -83,6 +102,27 @@ def guidance(text, *, exchanges=0, corrected=False, previous=''):
         if tone(text)=='joke':rule += '顺着笑点接一句，不分析笑话。'
         if _QUESTION.search(text):rule += '第一句直答具体问题，别只说收到。'
         if len(text)<=24 and not _QUESTION.search(text):rule += '一句就能接住的内容别铺开讲。'
+    if kind == 'normal' and not _QUESTION.search(text) and not _LONG.search(text):
+        if _IRONY.search(text):
+            rule += '可能是反话，先看事情顺不顺，别按字面道喜；不确定就回应处境。'
+        elif _LIGHT_TEASE.fullmatch(text.strip()) and tone(text) not in ('sad','upset','serious'):
+            rule += ('可以拿自己开个小玩笑，别回骂或给对方贴标签。' if exchanges>=3
+                     else '轻松回应就好，不假装熟络或反击。')
+        elif short_exchange:
+            rule += '这几轮都很短，接着这个节奏聊，别另起一段。'
+        if previous.rstrip().endswith(('？','?')):
+            rule += '上次已经问过了，先接对方给的答案，不要连续盘问。'
+    if kind == 'support':
+        rule += '回应具体处境，不猜原因。没有求建议时别开清单或打鸡血。'
+    if _LONG.search(text) and kind not in ('brief','correction'):
+        rule += '这次明确要求展开，讲清过程，不受上一轮简短风格限制。'
+    else:
+        rule += {'no_question':'对方不想被反问，直接回应。',
+                 'no_echo':'对方指出重复，换个切入点，有新信息才补充。',
+                 'plain':'对方要求自然直说，去掉客套和卖萌。',
+                 'brief':'对方嫌长，优先一句说清，保留必要条件。'}.get(explicit_style(text) or feedback, '')
+    if followup_signal(text)=='negative':
+        rule += '先核对上一轮漏答的具体问题，别照抄刚才的回答或只说抱歉。'
     if corrected:
         rule += '前文有纠正。只在同一话题参考用户的说法，撤回被质疑的旧判断，不把纠正视作已核实的事实。'
     if _OPENER.match(previous):rule += '上句已有语气词，这句直接从内容起笔。'
@@ -103,7 +143,10 @@ def recent_context(messages):
     prior_bot = [m['content'] for m in past if m.get('role')=='assistant' and isinstance(m.get('content'),str)]
     return dict(exchanges=min(len(prior_user),len(prior_bot)),
                 corrected=any(intent(t)=='correction' for t in prior_user[-3:]),
-                previous=prior_bot[-1] if prior_bot else '')
+                previous=prior_bot[-1] if prior_bot else '',
+                feedback=next((explicit_style(t) for t in reversed(prior_user[-3:])
+                               if explicit_style(t) or _LONG.search(t)), ''),
+                short_exchange=len(prior_user)>=2 and all(0<len(t.strip())<=12 for t in prior_user[-2:]))
 
 
 def corrected_pair(text):
@@ -133,6 +176,12 @@ def correction_reply(text):
     return '我收回刚才那处判断，谢谢你提醒。'
 
 
+def thread_feedback(recent,thread):
+    if not thread or not all(thread):return ''
+    same = [h for h in recent if (str(h.get('aid')),str(h.get('root_id')))==tuple(map(str,thread))]
+    return next((h['style_feedback'] for h in reversed(same[-3:]) if h.get('style_feedback')), '')
+
+
 def thread_correction(recent,thread):
     if not thread or not all(thread):return {}
     same=[h for h in recent if (str(h.get('aid')),str(h.get('root_id')))==tuple(map(str,thread))]
@@ -151,11 +200,11 @@ def small_reply(text, previous=''):
         elif re.search('心|爱|喜欢|❤|🥰',text):choices=('比心～','接住啦～')
         elif re.search('打招呼|挥手|👋',text):choices=('嗨呀～','挥挥手～')
     elif kind=='close':
-        choices=('好，回见。','嗯，先聊到这儿。') if '不用回' not in text else ('好。',)
+        choices=('好，回见。','下次见～','拜拜呀。') if '不用回' not in text else ('好。',)
     elif kind=='light':
         if tone(text) in ('sad','upset','serious'):choices=('嗯，我在。','我在听。')
         elif re.search('谢|辛苦',text):choices=('不客气呀～','不用谢～')
-        elif '哈' in text or '嘿' in text:choices=('嘿嘿～','哈哈～')
+        elif '哈' in text or '嘿' in text:choices=('嘿嘿～','哈哈～','噗。')
         else:choices=('好呀～','嗯嗯。')
     elif kind=='brief' and re.fullmatch(r'(?:请|你|回复|说话|可以|能不能|再|以后|能|用|回答)*(?:简短|简洁|说短|短|少说)(?:一?点|一些|点儿|好吗|吗|吧|哦|行吗|啦|[？?！!。~～])*', text.strip()):
         choices=('好，我说短点。','好呀，挑重点说。')
@@ -164,7 +213,8 @@ def small_reply(text, previous=''):
         if choices[0] not in previous:return choices[0]
     else:
         return ''
-    return random.choice([s for s in choices if s not in previous] or choices)
+    recent = re.sub(r'[\W_]', '', previous)
+    return random.choice([s for s in choices if re.sub(r'[\W_]', '', s) not in recent] or choices)
 
 
 def concise(text, kind):
@@ -188,7 +238,13 @@ def finish_reply(reply, incoming, *, previous='', corrected=False, veto=''):
             return '刚才的判断我先收回。人物关系我还不能确定。'
     if _OPENER.match(previous) or tone(incoming) in ('sad','upset','serious') or kind=='correction':
         reply=_OPENER.sub('',reply)
-    if kind=='normal' and tone(incoming)=='joke' and not _QUESTION.search(incoming):
+    if kind in ('normal','support') and not (_QUESTION.search(incoming) or _LONG.search(incoming)):
+        # Only detach whole, redundant service phrases. Preserve standalone and quoted text.
+        lead = re.sub(r'^(?:好的[呀呢]?|收到啦?|明白了|我明白你的意思了|我理解你的感受)[，,。！!]\s*', '', reply)
+        lead = re.sub(r'(?<=[。！!？?])\s*(?:还有什么(?:想聊的|想问的|需要我帮忙的)(?:吗|呢)?|你觉得呢|你呢|如果还有其他问题[，,]欢迎随时问我)[？?。！!～~]*$', '', lead)
+        if lead.strip() and re.search(r'[\u4e00-\u9fffA-Za-z0-9]',lead):
+            reply=lead.strip()
+    if kind=='normal' and tone(incoming)=='joke' and not _QUESTION.search(incoming) and not _LONG.search(incoming):
         kind='brief'
     return concise(reply,kind)
 
@@ -197,6 +253,7 @@ def followup_signal(text):
     """Count only overt reactions. A smile, silence or a new topic is not approval."""
     value=text.strip()
     if intent(value)=='correction':return 'corrected'
+    if explicit_style(value):return 'negative'
     if re.search('没回答|没答到|答非所问|没听懂我的|没看懂我的|不对啊|太啰嗦|别复读|又重复|没解决|没帮上|你跑题',value):
         return 'negative'
     if re.fullmatch(r'(?:谢谢(?:你|啦)?[，,！! ]*)?(?:解决了|懂了|我明白了|明白了|有用|有帮助|帮大忙了|答对了|说得对|解释得很清楚)[啊呀啦呢哦！!。~～ ]*',value):

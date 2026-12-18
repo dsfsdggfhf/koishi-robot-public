@@ -876,6 +876,8 @@ class MediaAnalyzer:
             else:
                 cfg["comment_max_length"] = ev.limit
                 recent = video_quality.style_hint(rule.get("_recent_comment_marks",()))
+                if rule.get("_short_rhythm") and ev.topic in ("comedy", "game", "other"):
+                    recent += "评论区常用短句，适合时直接接一句。具体提问和详细邀请优先。"
                 cfg["comment_style"] = recent + ev.instruction() + str(cfg.get("comment_style") or "")
         gen_budget = int(budgets.get("max_tokens") or 620)
         if want_comment and ev.limit >= 420:
@@ -3324,6 +3326,7 @@ def _analysis_cache_key(item: VideoItem, cfg: dict[str, Any], text_model: str, v
                         persona_prompt: str = "", knowledge_text: str = "") -> str:
     relevant = {
         "evidence_version": 6,
+        "comment_voice": 2,
         "screen_ocr": bool(cfg.get("screen_ocr", True)),
         "focus_seconds": cfg.get("focus_seconds"),
         "ffmpeg_available": bool(_find_tool("ffmpeg", str(cfg.get("ffmpeg_path") or ""))),
@@ -3632,10 +3635,12 @@ def _comment_quality(comment: str, analysis: MediaAnalysis, max_len: int = 220) 
         return _QualityVerdict(False, "含模板空话")
     if scene_checks.only_appearance(text,analysis):
         return _QualityVerdict(False, "只罗列外观，漏掉已有的动作变化")
-    if not 24 <= len(text) <= max_len:
+    from .safety import substantive_comment
+    hits = video_quality.detail_hits(text, analysis)
+    if len(text) > max_len or not substantive_comment(text, hits):
         return _QualityVerdict(False, "篇幅与实际素材不符")
     required = 1 if len(text) <= 80 else 2 if len(text) < 250 else 3
-    if video_quality.detail_hits(text,analysis) < required:
+    if hits < required:
         return _QualityVerdict(False, "缺少可以核对的细节")
     return _QualityVerdict(True, "ok")
 

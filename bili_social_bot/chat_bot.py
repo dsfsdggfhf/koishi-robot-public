@@ -7710,7 +7710,8 @@ class InteractiveChatBot:
             corrected = bool(last_correction)
             base_system += "\n" + answer_facts.GUIDANCE
             base_system += "\n" + reply_style.clock_context() + reply_style.guidance(
-                incoming_text,exchanges=len(recent),corrected=corrected)
+                incoming_text,exchanges=len(recent),corrected=corrected,
+                feedback=reply_style.thread_feedback(recent,thread))
 
             final_prompt = (
 

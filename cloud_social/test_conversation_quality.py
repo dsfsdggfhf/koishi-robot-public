@@ -22,6 +22,14 @@ class ConversationChecks(unittest.IsolatedAsyncioTestCase):
         self.ai=RelayAI({'providers':[{'id':'mock','base_url':'https://example.invalid',
                                       'key_name':'mock','model':'offline'}]}, {'mock':'example-test-value'},self.s)
 
+    def test_ending_matches_conversation(self):
+        from .ai import vary_ending
+        self.assertEqual(vary_ending('好呀～','原来如此～','明天聊'),'好呀')
+        self.assertEqual(vary_ending('好呀～','嗯。','明天聊'),'好呀～')
+        self.assertEqual(vary_ending('好呀～','嗯～','照抄这句'),'好呀～')
+        self.assertEqual(vary_ending('“好呀～”','嗯～','原句是什么'),'“好呀～”')
+        self.assertEqual(vary_ending('好呀～','嗯～','多用波浪号'),'好呀～')
+
     def test_mixed_emotion(self):
         for value in ('[生气]','[生气][微笑]','💢','😡','[无语]','[委屈]','💔','[心碎]','[难过]'):
             result=style.small_reply(value)

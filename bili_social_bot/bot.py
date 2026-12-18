@@ -3740,7 +3740,10 @@ class SocialBot:
             state = getattr(self,"state",None)
             if state:
                 marks = video_quality.recent_marks(state.data.get("history",[]))
-                rule = dict(rule, _recent_comment_marks=sorted(marks))
+                history = state.data.get("history", [])[-300:]
+                pace = next((row.get("pace") for row in reversed(history)
+                             if row.get("action") == "community_rhythm"), None)
+                rule = dict(rule, _recent_comment_marks=sorted(marks), _short_rhythm=pace=="short")
             global_media_cfg = self.config.data.get("media_understanding") or {}
             raw_timeout = rule_media_cfg.get(
                 "analysis_total_timeout_seconds",
@@ -4076,6 +4079,8 @@ class SocialBot:
                     samples.append(text)
             if not samples:
                 return
+            self.state.record_history({"action":"community_rhythm",
+                                       "pace":video_quality.community_rhythm(samples)})
             # 用 AI 提炼风格特征 + 梗/黑话，而不是照抄评论原文。
             if self.ai.available():
                 style_prompt = (

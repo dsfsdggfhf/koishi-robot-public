@@ -46,10 +46,13 @@ def _history_safe_item(item: Any) -> dict[str, Any]:
     if item.get("action") in {"comment_auto_reply","dynamic_comment_reply","at_reply"}:
         reply = str(item.get("reply") or "")
         if reply and not reply.startswith("[文本已脱敏"):
-            from .reply_style import fingerprint,intent,followup_signal,correction_veto
+            from .reply_style import fingerprint,intent,followup_signal,correction_veto,explicit_style
             out["reply_chars"] = len(reply)
             out["reply_intent"] = intent(str(item.get("incoming") or ""))
             out["incoming_signal"] = followup_signal(str(item.get("incoming") or ""))
+            style = explicit_style(item.get("incoming"))
+            if style:
+                out["style_feedback"] = style
             if out["reply_intent"]=="correction":
                 out["correction_veto"]=correction_veto(str(item.get("incoming") or ""))
             out["reply_signature"] = fingerprint(reply)

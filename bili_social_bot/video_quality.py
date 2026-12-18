@@ -224,7 +224,7 @@ class Evidence:
                '竖排标题、封面字样和数字也要核实。读法不一、字形模糊时省略原文和数值，'
                '只说能看清的变化。区分投稿标题和画面文字，直接引语必须逐字对应，转述不用引号。'
                '只写同一片段能对上的人物、动作、道具和提示。不凭交易情节猜货币、数量，不把不同游戏的提示拼起来。'
-               '从铺垫和结果中选一个有趣的变化，用你自己的反应接住它。画面静止时只写实际观察。'
+               '静态作品可以就一个小地方说说偏爱，别编动作。笑点落地就停，不再补一句这个转折很妙。'
                '不要罗列配色服装，不套用“一下、紧接着、突然、像是”的流水账，省略口癖、歌词和抽样序号。'
                '抽样解读会看错，重复的解读不等于事实。谁做的必须有同场依据，无把握时只讲道具或操作。']
         if self.frames<2:rules.append('缺连续画面，只谈有依据的文字，不推断动作、先后、运镜、结尾。')
@@ -312,6 +312,9 @@ def clean_draft(draft, analysis, ev):
 _FILLER = re.compile(r'(?<=[\u4e00-\u9fff])(?:fumo){1,3}(?=[。！？!?；;~～]|$)', re.I)
 _QUOTED_SPAN = re.compile(r'([“「《『‘"][^”」》』’"\n]+[”」》』’"]|\[[^]\n]{1,64}\])')
 _TICKS = {
+    'echo_change': (r'(?:也|又)(?:跟着|随之)(?=变|涨|亮|动|入镜|拉近|升|上[涨升]|转|成了|出现|受惊|好奇|松了|留住|消失|笑|抖|晃|跳|摇|跑|飞|走|往|退|被|换|落|停)','也跟着、也随之串联反应'),
+    'verdict': (r'(?:这个|这处|这一|这段)(?:转折|反差|反转|处理|设计)(?=太|真|好|挺|很|让|也|还|看|有|实在|特别|太有)','评价这个转折、这处反差'),
+    'focus': (r'(?:注意力|视线)(?:一下子?|反倒|反而|就|又|全|都|也|被|落|移|转|停)','视线或注意力的套话'),
     'interjection': (r'(?:咦+|诶呀?|欸+|哇哦?)[～~…]*[，,、！!？?]\s*','惊叹开场或插入感叹词'),
     'glance': (r'(?:(?:忍不住|不由得|不禁)(?:想|要)?(?:又|再)?|(?:又|再|想))?多看了?(?:那[^。！？；，,\n]{1,7})?(?:几|一|两|二|三)?(?:眼|遍|次)','多看几眼或想多看一遍'),
     'urge': (r'忍不住|不由得|不禁','忍不住、不禁'),
@@ -334,6 +337,14 @@ def style_marks(text):
     return marks
 
 
+def community_rhythm(samples):
+    """Only aggregate the cadence of existing public samples, never quote them."""
+    lengths = {re.sub(r'\[[^\]]{1,40}\]|\s+', '', s) for s in samples
+               if not re.search(r'https?://|@|转发|关注我', s)}
+    sizes = [len(t) for t in lengths if len(t) >= 5]
+    return 'short' if len(sizes) >= 6 and sum(n <= 32 for n in sizes)*3 >= len(sizes)*2 else ''
+
+
 def recent_marks(history):
     recent = [row for row in history if row.get('action')=='comment_sent'][-_GAP:]
     return {k for row in recent for k in (row.get('style_marks') or ()) if k in _TICKS}
@@ -353,6 +364,9 @@ def _vary(part, seen):
         if kind not in seen:
             seen.add(kind)
             return m[0]
+        # Only detach a redundant adverb. Keep actual following or pursuit intact.
+        if kind == 'echo_change' and re.match(r'变化|变成|入镜|拉近|上[涨升]|成了|出现|受惊|好奇|松了|留住|消失|亮了',part[m.end():]):
+            return m[0][0]
         if kind == 'interjection' or (kind == 'urge' and re.match(
                 r'想|跟着|专门|偷偷|盯着|笑了', part[m.end():])):
             return ''

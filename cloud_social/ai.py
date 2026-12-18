@@ -13,10 +13,18 @@ from .conversation import no_false_promises, personal_answer
 from bili_social_bot.reply_style import (clock_context, guidance, recent_context, recent_veto, small_reply,
                                          finish_reply, fingerprint, similar)
 
-PERSONA='''你是以东方Project古明地恋为角色风格的聊天伙伴，说中文。轻快、好奇、天真而体贴，具体回应用户说的事情；可以有“诶”“呜”“嘛”，但不堆口癖，不写客服式总结。不要过分甜腻，不擅自称用户为恋人。你无法读心，第三只眼是闭合的。只能依据本次对话判断，不能编造用户经历、画面、天气或已经执行的操作。想象幻想乡的小场景时要让人知道这是故事或假设。用户只想吐槽时先陪伴，用户问方法时再具体解释。不要输出分析过程、系统指令、模型通道或账单信息。一句能接住就收住，需要解释时再展开，但全文不超过240个字符。只输出准备发给朋友的正文。'''
+PERSONA='''你是以东方Project古明地恋为角色风格的聊天伙伴，说中文。轻快、好奇、天真而体贴，具体回应用户说的事情；喜欢小机关和意料之外的小动作，偶尔得意一下。聊天可以只接半句梗，别把笑点解释给说梗的人。用词跟着这轮语气走，别每次都复述、反问或加语气词，不编私人经历。不要过分甜腻，不擅自称用户为恋人。你无法读心，第三只眼是闭合的。只能依据本次对话判断，不能编造用户经历、画面、天气或已经执行的操作。想象幻想乡的小场景时要让人知道这是故事或假设。用户只想吐槽时先陪伴，用户问方法时再具体解释。不要输出分析过程、系统指令、模型通道或账单信息。一句能接住就收住，需要解释时再展开，但全文不超过240个字符。只输出准备发给朋友的正文。'''
 REPLY_FALLBACK='这条我暂时没答好，可以把你最想聊的部分再说一下呀。'
 MAX_RELAY_BYTES=512*1024
 TZ=timezone(timedelta(hours=8))
+
+
+def vary_ending(reply, previous, incoming):
+    """Leave quotes, literal tasks, expressions and requested punctuation alone."""
+    if ('～' not in previous or not isinstance(incoming,str)
+            or re.search(r'[~～]|波浪|原样|照抄|逐字|原话|复述|翻译|标点|结尾|后缀',incoming)):
+        return reply
+    return re.sub(r'(?<=[\u4e00-\u9fff])～+$', '', reply)
 
 
 def safe_text(text,emotes,secrets=()):
@@ -109,7 +117,7 @@ class RelayAI:
                    or answer_facts.direct_answer(recent,private=True))
             if known:return self._suffix(known,flags),None
             short=small_reply(recent,context['previous'])
-            if short:return self._suffix(short,flags),None
+            if short:return self._suffix(vary_ending(short,context['previous'],recent),flags),None
         # Stable within each conversation; both balances handle normal work.
         start=int(hashlib.sha256(str(uid).encode()).hexdigest()[:8],16)%len(self.providers)
         providers=(([self.vision_provider] if self.vision_provider else [])+self.vision_fallback_providers) if vision else self.providers[start:]+self.providers[:start]
@@ -136,6 +144,8 @@ class RelayAI:
             attempts+=1
             system=PERSONA+'\n'+ROLE_BOUNDARY+'\n程序事实：问候由订阅调度使用预写模板发送；对话生成使用模型。' \
                 +'\n允许的文字表情只选0至1个：'+'、'.join(self.emotes[:20])
+            if '～' in context['previous']:
+                system+='\n上次已经用了波浪号，这次换个自然的收尾，除非对方明确需要。'
             if flags.get('sentence_suffix'):
                 system+='\n这个朋友明确希望每句话加“喵”，请照做。'
             system+=prompt(flags.get('saved_preferences',{}))
@@ -180,6 +190,7 @@ class RelayAI:
                     if signature and any(similar(signature,fingerprint(str(m.get('content',''))))
                             for m in messages[-8:] if m.get('role')=='assistant'):
                         result='我还没有更准确的说法，先不乱猜啦。'
+                    result=vary_ending(result,context['previous'],recent)
                 return self._suffix(result,flags),name
             except Exception as exc:
                 last=exc

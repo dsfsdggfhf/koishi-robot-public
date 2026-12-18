@@ -165,7 +165,15 @@ def ensure_marker(text: str, marker: str, required: bool = True) -> str:
     return text
 
 
-def _looks_low_quality_comment(text: str) -> str:
+def substantive_comment(text: str, matched_details: int) -> bool:
+    """A short reaction needs stronger evidence than a long comment."""
+    body = re.sub(r"\[[^\]]*\]", "", text)
+    body = re.sub(r"[♪♬~!！?？…,.，。\-—\s()（）]+", "", body)
+    return len(body) >= 24 or (matched_details >= 2 and
+                               len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", body)) >= 14)
+
+
+def _looks_low_quality_comment(text: str, matched_details: int = 0) -> str:
     t = str(text or "").strip()
     if not t:
         return "评论为空"
@@ -178,9 +186,7 @@ def _looks_low_quality_comment(text: str) -> str:
     if hits:
         return "空泛模板痕迹：" + "、".join(hits)
     # 只有歌词/表情/感叹，没有内容细节
-    body = re.sub(r"\[[^\]]+\]", "", t)
-    body = re.sub(r"[♪♬~!！?？…,.，。\-—\s()（）]+", "", body)
-    if len(body) < 24:
+    if not substantive_comment(t, matched_details):
         return "正文信息量过低"
     detail_markers = [
         "标题", "字幕", "封面", "画面", "镜头", "弹幕", "配乐", "音频", "台词", "歌词", "角色", "灵梦", "魔理沙", "恋", "咲夜", "蕾米", "芙兰", "妖梦", "琪露诺", "早苗", "阿求", "铃仙", "摩多罗", "隐岐奈", "文", "慧音", "妹红", "美铃", "爱丽丝", "青娥", "芳香", "阿空", "尤魔", "米斯蒂娅", "大妖精", "MMD", "手书", "EX", "Luna", "Easy", "Normal", "Hard", "Ph", "Extra", "封面", "鸟居", "翅膀", "帽子", "字幕里", "开头", "后面", "最后"
@@ -204,7 +210,7 @@ def validate_comment(text: str, forbidden_words: Iterable[str], marker: str = ""
     inj = looks_like_prompt_injection(text)
     if inj:
         return False, "疑似提示词注入内容", text
-    lowq = _looks_low_quality_comment(text)
+    lowq = _looks_low_quality_comment(text, matched_details)
     # A concrete object or operation from the material need not include
     # stock words such as “镜头”. All hard checks and minimum substance still apply.
     if lowq == "缺少具体内容细节" and matched_details >= 2:
