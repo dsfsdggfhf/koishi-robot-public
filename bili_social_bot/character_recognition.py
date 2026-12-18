@@ -8,6 +8,42 @@ from .constants import CHARACTER_REFERENCE_CHARS, CHARACTER_REFERENCE_FALLBACK, 
 from .utils import resolve_path
 
 
+def vision_reference(text: str, budget: int) -> str:
+    """Keep leading evidence and spread the remaining space over the role cards."""
+    if budget <= 0:
+        return ""
+    head, marker, tail = text.partition("## 常见识别卡")
+    if len(text) <= budget or not marker:
+        return text[:budget]
+    cards = []
+    for line in tail.split("\n## ", 1)[0].splitlines():
+        pair = line.strip().strip("|").split("|")
+        if len(pair) != 2:
+            continue
+        name, clue = (item.strip() for item in pair)
+        if name and clue and name != "角色" and not name.startswith("-"):
+            cards.append((name, clue))
+    if not cards:
+        return text[:budget]
+    leading = head[:min(600, budget // 5)].rstrip()
+    if len(leading) < len(head):
+        stop = max(leading.rfind("。"), leading.rfind("\n"))
+        if stop > 0:
+            leading = leading[:stop+1].rstrip()
+    prefix = leading + "\n角色速查（仅比对可见特征，缺少标志物时不要编造）\n"
+    room = (budget - len(prefix) - sum(len(n) + 2 for n, _ in cards)) // len(cards)
+    if room < 6:
+        return text[:budget]
+    rows = []
+    for name, clue in cards:
+        detail = clue.split("；")[0].rstrip("。")
+        if len(detail) > room:
+            stop = max(detail.rfind(d, 0, room + 1) for d in "，、。")
+            detail = detail[:stop] if stop >= 5 else detail[:room-1] + "…"
+        rows.append(name + " " + detail)
+    return prefix + "\n".join(rows)
+
+
 def _load_fumo_reference(limit: int = 2600) -> str:
     """Load compact fumo/plush recognition reference for vision prompts."""
     try:

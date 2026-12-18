@@ -16,6 +16,7 @@ import httpx
 
 from .ai_runtime_status import EndpointRedirectError, error_category
 from .constants import *
+from .character_recognition import vision_reference
 from .quality_style import DAILY_INTERACTION_STYLE
 from .visual_task_helper import infer_visual_task, build_visual_system_prompt
 from .image_quality_helper import prepare_image_for_vision, SOURCE_MAX_BYTES
@@ -1659,7 +1660,7 @@ class AIClient:
                 "画面里出现角色时请逐项对照：发色、帽子/头饰、服装颜色与款式、道具、翅膀/尾巴/第三只眼、画面文字。"
                 "至少两个强特征吻合才能确认角色；只吻合发色/帽子时必须写'疑似'或'不确定'；"
                 "如果画面角色明显来自非东方作品，请明确写非东方角色，不要为了贴合标题硬套东方角色名：\n"
-                + reference_text[:KNOWLEDGE_CHARS_REFERENCE]
+                + vision_reference(reference_text, KNOWLEDGE_CHARS_REFERENCE)
             )
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt or "请描述这些 B站视频封面/关键帧里的主要内容，尤其是角色、场景、动作、画面文字、PPT要点和可见主题。不要编造看不到的内容。"}]
         skipped: list[str] = []
@@ -1835,7 +1836,7 @@ class AIClient:
             return ""
         system_prompt = "你是谨慎的东方Project角色识别助手。只根据图片可见证据判断；不确定必须说不确定。角色识别前必须先区分身体本体、头饰/饰品、服装和道具：绿色蝴蝶结/发饰不是绿发，衣服/袋子/挂件颜色不是发色或身体特征，边界不清要写疑似饰品/不确定。"
         if reference_text:
-            system_prompt += "\n\n角色参考与纠错记忆：\n" + reference_text[:KNOWLEDGE_CHARS_REFERENCE]
+            system_prompt += "\n\n角色参考与纠错记忆：\n" + vision_reference(reference_text, KNOWLEDGE_CHARS_REFERENCE)
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt or "请识别图片中的角色，并说明依据。"}]
         for path in image_paths[:max(1, int(max_images or 4))]:
             p = Path(path)

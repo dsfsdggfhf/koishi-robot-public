@@ -2305,6 +2305,7 @@ class InteractiveChatBot:
 
                 self.log(f"私信角色识别样本匹配失败 uid={uid}：{type(exc).__name__}: {str(exc)[:120]}", "WARN")
 
+            competing = False
             if sample_matches:
 
                 best = sample_matches[0]
@@ -2325,7 +2326,15 @@ class InteractiveChatBot:
 
                 source = str(best.get("source") or best.get("video_id") or "训练/纠错样本").strip()
 
-                if correct and dist <= 4:
+                competing = any(
+                    str(m.get("correct") or "").strip() != correct and int(m["distance"]) <= dist + 4
+                    for m in sample_matches[1:]
+                )
+                if competing:
+                    sample_matches = []
+                elif correct and dist <= 4 and len(paths) == 1:
+                    if source == "fanart-reference":
+                        return f"识别结果：这张图和恋恋存的参考图对上了，是『{correct}』。"
 
                     if wrong and wrong != "official-reference":
 
@@ -2334,6 +2343,16 @@ class InteractiveChatBot:
                     return self._hard_limit_text(f"识别结果：确认是『{correct}』。这张图命中了本地角色参考样本（相似距离 {dist}，来源：{source}），所以优先采用样本标注。", 360)
 
 
+
+            # Model loading and inference must not block the chat event loop.
+            if len(paths) == 1 and not competing:
+                try:
+                    local_name = await asyncio.to_thread(self.media.local_single_role, paths[0])
+                except Exception as exc:
+                    self.log(f"离线识别不可用，继续视觉复核：{type(exc).__name__}", "WARN")
+                else:
+                    if local_name and not any(m.get("correct") != local_name for m in sample_matches):
+                        return f"识别结果：这张画里最像『{local_name}』，恋恋先认到这里～"
 
             ref = ""
 
@@ -2345,7 +2364,7 @@ class InteractiveChatBot:
 
                 ref = self.media.character_reference_for_context("东方Project 角色识别 私信图片")
 
-            sample_hint = format_sample_match_hint(sample_matches)
+            sample_hint = format_sample_match_hint(sample_matches) if len(paths) == 1 else ""
 
             if sample_hint:
 
@@ -2355,7 +2374,7 @@ class InteractiveChatBot:
 
                 "这是互关用户通过私信发来的角色识别图片。任务：仅识别东方Project角色。\n"
 
-                "重要优先级：如果【本地角色样本匹配】提示存在，尤其是手工训练/纠错样本，请优先采用样本结论；不要被相似的发色、帽子或阳伞误导。\n"
+                "相似样本仅供交叉核对，和画面冲突时不能强行套用。不要把卷发、发结当成角，或为猜出的角色补写看不清的道具。\n"
 
                 "请按图片可见证据判断：先区分身体本体、头饰/饰品、服装和道具，再看发色/瞳色、帽子或头饰、服装配色和款式、道具、翅膀/尾巴/第三只眼/面具、画面文字。绿色蝴蝶结/发饰不是绿发，衣服/袋子/挂件颜色不是发色或身体特征，边界不清要写疑似饰品/不确定。\n"
 
@@ -2375,11 +2394,7 @@ class InteractiveChatBot:
 
             )
 
-            # 私信识别角色走高精度优先：样本命中已在上面直接返回；未命中时用
-
-            # role_vision_model（gpt-5.5）判断。高可信通道失败/无输出时不再回退
-
-            # minimax-m3 保底（5.5 可信度更高，低可信判断宁可不猜，避免误导）。
+            # 样本和离线结果不足时，使用配置的高精度视觉线路，失败时不硬猜。
 
             gpt_desc = ""
 

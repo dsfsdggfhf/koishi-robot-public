@@ -14,6 +14,10 @@ _DISPLAY_NAMES = {
     '莉莉白': '莉莉霍瓦特',
 }
 _EXACT_NAMES = dict(ROMAJI_TO_CN, **{
+    'kicchou yachie': '吉吊八千慧', 'yatadera narumi': '矢田寺成美',
+    'himemushi momoyo': '姬虫百百世', 'wakasagihime': '若鹭姬',
+    'mizuhashi parsee': '水桥帕露西', 'kasodani kyouko': '幽谷响子',
+    'joutouguu mayumi': '杖刀偶磨弓', 'sekibanki': '赤蛮奇',
     'hoshiguma yuugi': '星熊勇仪', 'yuugi hoshiguma': '星熊勇仪',
     'hatsune miku': '初音未来', '初音ミク': '初音未来',
 })

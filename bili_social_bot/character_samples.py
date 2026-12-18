@@ -229,7 +229,9 @@ def format_sample_match_hint(matches: list[dict[str, Any]]) -> str:
         vid = str(m.get("video_id") or "")
         source = str(m.get("source") or "")
         dist = str(m.get("distance")) if m.get("distance") is not None else ""
-        if wrong == "official-reference" or source.startswith("THBWiki"):
+        if source == "fanart-reference":
+            lines.append(f"- 同人图相似候选『{correct}』，距离 {dist}，只作线索，需核对画面。")
+        elif wrong == "official-reference" or source.startswith("THBWiki"):
             lines.append(f"- 官方参考样本标注为『{correct}』；来源 {source or vid or '未知'}；相似距离 {dist}。")
         elif wrong in {"manual-confirmed", "人工确认", "用户确认"} or source.startswith("training-image-confirmed"):
             lines.append(f"- 人工确认训练样本标注为『{correct}』；来源 {vid or source or '未知'}；相似距离 {dist}。")

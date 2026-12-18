@@ -257,6 +257,24 @@ class MediaAnalyzer:
         self.character_recognizer = LocalCharacterRecognizer(self.config, knowledge_text=self.knowledge_text, logger=self.logger)
         self._character_lib_cache: dict[str, str] | None = None  # legacy compatibility
 
+    def local_single_role(self, path: str) -> str:
+        """Accept one distinct, strongly supported character on explicit role queries only."""
+        from .game_guard import detected
+        if not self.config.get("character_vote_enabled", True) or detected():
+            return ""
+        with _borrow_wd_tagger() as tagger:
+            if tagger is None:
+                return ""
+            hits = tagger.predict(path, topk=3)
+        threshold = max(0.90, float(self.config.get("wd_min_score", .6)))
+        aliases = role_alias_map(self.character_recognizer.aliases())
+        candidates = local_frame_candidates(hits, aliases, threshold)
+        if not candidates or candidates[0]["reason"] != "counted_primary":
+            return ""
+        if any(c["reason"] == "invalid_score" or c["score"] >= .35 for c in candidates[1:]):
+            return ""
+        return candidates[0]["name"]
+
     def _character_recognition_cfg(self) -> dict[str, Any]:
         return self.character_recognizer.cfg()
 

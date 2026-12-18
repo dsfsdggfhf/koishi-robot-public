@@ -25,6 +25,7 @@ from . import features, personal, play, watched
 from .consent import optout_command
 from .conversation import SHORT, auto_notice, expired_greeting
 from .dm_images import image_data_url, message_url
+from .role_gallery import RoleGallery
 
 LOG=logging.getLogger('koishi.cloud')
 TZ=ZoneInfo('Asia/Shanghai')
@@ -81,6 +82,7 @@ class Service:
             self.birthday_stories=birthdays.stories_from_markdown(Path(self.cfg['birthdays']['stories_file']).read_text(encoding='utf-8-sig'))
             if not self.birthday_stories:raise ValueError('birthday_stories_missing')
         self.ai=RelayAI(self.cfg,self.secrets,self.store)
+        self.ai.role_gallery=RoleGallery.load(self.private/"role_gallery.json")
         cookies=self.secrets['bilibili_cookies']
         self.me=str(cookies.get('DedeUserID') or cookies.get('dedeuserid'))
         self.credential=Credential(sessdata=cookies.get('SESSDATA') or cookies.get('sessdata'),
