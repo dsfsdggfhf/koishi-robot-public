@@ -32,7 +32,7 @@ from .ai import AIClient, clean_reply_text
 
 from .constants import *
 
-from .bili_client import BiliClient, OutboundDeliveryUnknown, VideoItem
+from .bili_client import BiliClient, FavoriteFolderLimit, OutboundDeliveryUnknown, VideoItem
 
 from .command import help_text, is_command, parse_command, unknown_tip
 
@@ -75,6 +75,9 @@ from .visual_task_helper import (infer_visual_task, build_visual_user_prompt,
 from .conversation_understanding import build_understanding_guidance
 
 from .safety import looks_like_prompt_injection, validate_comment, validate_message
+from . import reply_style
+from . import answer_facts
+from .video_dialogue import checked_answer
 from .interaction_guard import ROLE_BOUNDARY, is_rule_override, public_facts_reply, reject_generated_reply
 
 from .state import BotState, interactive_status_done
@@ -1024,9 +1027,14 @@ class InteractiveChatBot:
 
         # 读字与报错答复保留原文；所有回复仍执行下方知识、安全及长度检查。
 
-        if not preserve_quotes:
+        incoming = str(getattr(fake_item, "desc", "") or "")
+        kind = reply_style.intent(incoming)
+        direct = (channel=="at" or kind!="normal" or reply_style.tone(incoming) in ("upset","sad","serious")
+                  or re.search(r"[？?]|为什么|怎么|请问|哪里|哪一", incoming))
+        if not preserve_quotes and not direct:
 
-            reply = self._maybe_lyric_opener(reply, channel)
+            if len(reply)>=60 and re.search(r"音乐|歌曲|唱歌|歌词|旋律|演奏",incoming):
+                reply = self._maybe_lyric_opener(reply, channel)
 
             if is_comment:
 
@@ -4957,7 +4965,9 @@ class InteractiveChatBot:
 
         reply = ""
 
-        if analysis and analysis.comment_draft and not img_ctx and not needs_direct_reply:
+        if not analysis and not img_ctx and answer_facts.needs_video(incoming):
+            reply = answer_facts.VIDEO
+        elif analysis and analysis.comment_draft and not img_ctx and not needs_direct_reply:
 
             reply = analysis.comment_draft
 
@@ -4992,6 +5002,9 @@ class InteractiveChatBot:
             )
 
 
+
+        if analysis and reply and not img_ctx:
+            reply = checked_answer(incoming, reply, analysis, {})
 
         # 在回复里 @ 对方（昵称前加 @）。
 
@@ -5131,7 +5144,7 @@ class InteractiveChatBot:
 
         item = row.get("item") or {}
 
-        from .at_video import has_pending_invitation
+        from .at_video import has_pending_invitation, thread_reply
 
         if has_pending_invitation(self, item):
 
@@ -5326,7 +5339,19 @@ class InteractiveChatBot:
 
         )
 
-        reply = await self._generate_chat_reply(incoming_text=incoming, context=context, max_len=int(cfg.get("reply_max_length") or REPLY_DEFAULT_MAX_LEN), uid=str(user.get("mid") or ""), use_premium=True)
+        reply = ""
+        video_followup = False
+        if not img_ctx and not is_dynamic_notice and bvid:
+            reply = await thread_reply(self, str(user.get("mid") or ""), aid, root_id, bvid, incoming,
+                                       int(cfg.get("reply_max_length") or REPLY_DEFAULT_MAX_LEN))
+            video_followup = bool(reply)
+        # Do not infer a clip from a parent comment when a thread has no matching observation.
+        if not reply and not img_ctx and answer_facts.needs_video(incoming):
+            reply = answer_facts.VIDEO
+        if not reply:
+            reply = await self._generate_chat_reply(
+                incoming_text=incoming, context=context, max_len=int(cfg.get("reply_max_length") or REPLY_DEFAULT_MAX_LEN),
+                uid=str(user.get("mid") or ""), use_premium=True, thread=(aid,root_id))
 
         fake_item = VideoItem(bvid=bvid, aid=aid, title=str(item.get("title") or "评论区对话"), desc=incoming)
 
@@ -5627,6 +5652,9 @@ class InteractiveChatBot:
         })
 
         self.state.save()
+        if video_followup:
+            from .video_dialogue import remember_public
+            remember_public(self,str(user.get("mid") or ""),aid,root_id,bvid,parent_id,incoming,safe)
 
         return True
 
@@ -5673,6 +5701,9 @@ class InteractiveChatBot:
             try:
 
                 return await coro_factory()
+
+            except FavoriteFolderLimit:
+                raise
 
             except OutboundDeliveryUnknown as exc:
 
@@ -6492,9 +6523,9 @@ class InteractiveChatBot:
 
                 folder = datetime.now().strftime("%Y年%m月%d日")
 
-                await self._run_with_retry("收藏", lambda: self.client.favorite_video(item, folder))
+                receipt = await self._run_with_retry("收藏", lambda: self.client.favorite_video(item, folder))
 
-                return f"{name}，已经收藏到「{folder}」：{item.title[:40]}"
+                return f"{name}，这条视频已经在「{receipt['folder_name']}」里啦：{item.title[:40]}"
 
             if action in ("deep_comment", "vision_comment"):
 
@@ -7400,11 +7431,18 @@ class InteractiveChatBot:
 
 
 
-    async def _generate_chat_reply(self, incoming_text: str, context: str, max_len: int, use_premium: bool = False, uid: str = "", dm_mode: bool = False, visual_task: str = "") -> str:
+    async def _generate_chat_reply(self, incoming_text: str, context: str, max_len: int, use_premium: bool = False, uid: str = "", dm_mode: bool = False, visual_task: str = "", thread=None) -> str:
 
         known = public_facts_reply(incoming_text)
         if known:
             return known
+        if not visual_task and "图片观察任务：" not in context:
+            factual = answer_facts.direct_answer(incoming_text)
+            if factual:
+                return factual
+            short = reply_style.small_reply(incoming_text)
+            if short:
+                return short
         if self.ai.available():
 
             # 同一轮现有模型调用内读懂原话；规则预算替换部分旧上下文，不加复核轮次。
@@ -7662,6 +7700,14 @@ class InteractiveChatBot:
             # 私信上下文必须继续传入最终阶段；否则思考要点一旦漏掉称呼/承诺，最终回复仍会像断片。
 
             final_context = reply_context
+            history = getattr(getattr(self,"state",None),"data",{}).get("history",[])
+            recent = [h for h in history[-400:] if not dm_mode and uid and str(h.get("uid",""))==str(uid)
+                      and h.get("action") in ("comment_auto_reply","dynamic_comment_reply","at_reply")][-8:]
+            last_correction = reply_style.thread_correction(recent,thread)
+            corrected = bool(last_correction)
+            base_system += "\n" + answer_facts.GUIDANCE
+            base_system += "\n" + reply_style.clock_context() + reply_style.guidance(
+                incoming_text,exchanges=len(recent),corrected=corrected)
 
             final_prompt = (
 
@@ -7796,6 +7842,11 @@ class InteractiveChatBot:
             if reject_generated_reply(reply):
                 reply = ""
 
+            if reply and not exact_image_text:
+                alternative = answer_facts.unverified_claim(reply, question=incoming_text)
+                if alternative:
+                    return alternative
+
             # 原文中的星号、英文和换行属于证据，不做可爱语气清理。
 
             if not exact_image_text:
@@ -7846,6 +7897,16 @@ class InteractiveChatBot:
 
                     self.log(f"私信质量门异常（已跳过清理）：{type(exc).__name__}: {str(exc)[:80]}", "WARN")
 
+                if not exact_image_text:
+                    reply = reply_style.finish_reply(reply,incoming_text,corrected=corrected,
+                                                     veto=last_correction.get("correction_veto",""))
+                    if not dm_mode and uid:
+                        # Only compare public conversational turns for this user.
+                        signature = reply_style.fingerprint(reply)
+                        previous = [h.get("reply_signature") for h in recent if h.get("reply_signature")][-5:]
+                        if signature and any(reply_style.similar(signature,p) for p in previous):
+                            reply = "这点我还没弄清，先不重复刚才的猜测啦。"
+                    reply = answer_facts.unverified_claim(reply, question=incoming_text) or reply
                 return reply
 
         return _fallback_reply(incoming_text, max_len) if dm_mode else ""

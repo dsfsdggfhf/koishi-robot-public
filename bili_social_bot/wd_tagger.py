@@ -30,6 +30,8 @@ class WDTagger:
             providers = [p for p in ('CUDAExecutionProvider', 'CPUExecutionProvider')
                          if p in ort.get_available_providers()]
             options = ort.SessionOptions()
+            if providers == ['CPUExecutionProvider']:
+                options.enable_cpu_mem_arena = False
             options.intra_op_num_threads = 3
             options.add_session_config_entry('session.intra_op.allow_spinning', '0')
             self._session = ort.InferenceSession(str(self.model_path), sess_options=options, providers=providers or None)

@@ -149,6 +149,12 @@ class EmoteSelector:
     def decorate_comment(self, text: str, item: VideoItem, analysis: MediaAnalysis | None = None, max_len: int = 500) -> str:
         if not self.enabled:
             return text
+        # Platform emotes and kaomoji share one budget. Keep an existing lyric
+        # or a very short answer intact rather than adding a second flourish.
+        if len(text.strip())<25 or text.lstrip().startswith(('♪','♬','♩','♫')):
+            return text
+        remaining=(1 if len(text)<120 else 2)-len(re.findall(r'\[[^\]\n]{1,32}\]',text))
+        if remaining<=0:return text
         burst = random.random() < self.comment_burst_probability
         e_min, e_max = (self.comment_burst_min, self.comment_burst_max) if burst else (self.comment_min, self.comment_max)
         k_min, k_max = (self.kaomoji_comment_burst_min, self.kaomoji_comment_burst_max) if burst else (self.kaomoji_comment_min, self.kaomoji_comment_max)
@@ -157,8 +163,7 @@ class EmoteSelector:
         k_max = min(k_max, cap); k_min = min(k_min, k_max)
         yasuzume = self.select(item, analysis, min_count=e_min, max_count=e_max)
         kaomoji = self._select_kaomoji(item, analysis, k_min, k_max)
-        # 交替混合两类表情，避免颜文字一股脑堆在结尾。
-        emotes = _interleave(yasuzume, kaomoji)
+        emotes = _interleave(yasuzume, kaomoji)[:remaining]
         return _attach_emotes(text, emotes, position=self.position, sep=self.separator, max_len=max_len)
 
     def decorate_message(self, text: str, item: VideoItem, analysis: MediaAnalysis | None = None, max_len: int = 900) -> str:

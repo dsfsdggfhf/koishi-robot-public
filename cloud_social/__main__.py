@@ -1,17 +1,19 @@
 import argparse
 import asyncio
+from contextlib import closing
 from datetime import datetime
 import json
 import logging
 from pathlib import Path
 import sqlite3
 import sys
+import time
 
 
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--config',required=True)
-    parser.add_argument('action',choices=['run','check','status','pause','resume',
+    parser.add_argument('action',choices=['run','check','status','pause','resume','suggestions',
                                          'pause-outbound','resume-outbound','release-restore-hold','announcement'])
     parser.add_argument('--confirm-reconciled',action='store_true')
     parser.add_argument('--manifest',type=Path)
@@ -21,13 +23,36 @@ def main():
     if args.action!='announcement' and any(value is not None for value in (args.manifest,args.apply,args.expected_mutual)):
         parser.error('--manifest, --apply and --expected-mutual are only for announcement')
     config_path=Path(args.config).resolve()
+    if args.action=='suggestions':
+        # Operator-only local CLI. Never expose the inbox through a chat command.
+        path=config_path.parent/'state.sqlite3'
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+            result=sorted((dict(day=item['day'],category=item['category'],text=item['text'])
+                           for row in db.execute("SELECT value FROM kv WHERE key GLOB 'ideas:*'")
+                           for item in json.loads(row[0])),key=lambda i:(i['day'],i['category']),reverse=True)
+        print(json.dumps(result,ensure_ascii=False))
+        return
     if args.action=='status':
+        from .health import feature_health,public_error
         path=config_path.parent/'state.sqlite3'
         if not path.exists():print(json.dumps({'running_state_exists':False}));return
-        with sqlite3.connect(path.as_uri()+'?mode=ro',uri=True) as db:
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+            db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
             stats={r[0]:r[1] for r in db.execute('SELECT status,COUNT(*) FROM jobs GROUP BY status')}
-            values={r[0]:json.loads(r[1]) for r in db.execute("SELECT key,value FROM kv WHERE key IN ('heartbeat','pause_until','scheduled_paused','emergency_send_hold','restore_send_hold','last_poll_ok','last_poll_error','platform_last_error','risk_state','authentication_verified_at') OR key LIKE 'ai_count:%' OR key LIKE 'last_ai_error:%'")}
-        print(json.dumps({'jobs':stats,'state':values},ensure_ascii=False,indent=2));return
+            values={r[0]:json.loads(r[1]) for r in db.execute("SELECT key,value FROM kv WHERE key IN ('heartbeat','pause_until','scheduled_paused','emergency_send_hold','restore_send_hold','last_poll_ok','last_poll_error','platform_last_error','risk_state','authentication_verified_at','audience_sync_status') OR key LIKE 'ai_count:%' OR key LIKE 'last_ai_error:%'")}
+            values={key:public_error(value) if key.startswith('last_ai_error:') else value for key,value in values.items()}
+            cfg=json.loads(config_path.read_text(encoding='utf-8-sig'))
+            def get(key,default=None):
+                row=db.execute('SELECT value FROM kv WHERE key=?',(key,)).fetchone()
+                return json.loads(row[0]) if row else default
+            features=feature_health(cfg,get,time.time())
+            monitor=get('monitor_status',{})
+            enabled=bool(cfg.get('alerts',{}).get('enabled'))
+            alerts={'enabled':enabled,'smtp_configured':monitor.get('smtp_configured'),
+                'delivery':('disabled' if not enabled else 'unconfigured' if monitor.get('smtp_configured') is False
+                    else 'not_checked' if monitor.get('alerts_enabled')!=enabled else monitor.get('alert_delivery','not_checked'))}
+        print(json.dumps({'jobs':stats,'state':values,'features':features,'alerts':alerts,
+                          'dm_quality_24h':monitor.get('dm_quality_24h',{})},ensure_ascii=False,indent=2));return
     from .service import Service
     service=Service(config_path)
     if args.action=='announcement':

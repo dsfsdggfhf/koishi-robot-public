@@ -19,6 +19,7 @@ from .constants import *
 from .quality_style import DAILY_INTERACTION_STYLE
 from .visual_task_helper import infer_visual_task, build_visual_system_prompt
 from .image_quality_helper import prepare_image_for_vision, SOURCE_MAX_BYTES
+from .vision_routing import VisionRouting
 
 
 VIDEO_EVIDENCE_BOUNDARY = (
@@ -218,41 +219,11 @@ COMMENT_POINT_GUIDANCE = (
 
 
 def _comment_length_guidance(max_len: int) -> str:
-    """Return tier-aware active-comment length guidance.
-
-    The config may raise comment_max_len to 550/650/700 for 40/48/60 keyframes.
-    If the prompt still says 120-260字, models treat the new value only as a cap,
-    so keep low-evidence escape hatches but make the intended target explicit.
-    """
-    try:
-        n = int(max_len or 0)
-    except Exception:
-        n = 120
-    if n >= 680:
-        target = "650-700字"
-    elif n >= 630:
-        target = "600-650字"
-    elif n >= 520:
-        target = "500-550字"
-    elif n >= 420:
-        target = "380-450字"
-    else:
-        target = "120-260字"
-    if n >= 420:
-        return (
-            f"有画面/字幕/音频证据时不要写成短夸夸，正文目标保持{target}，"
-            "这是正常目标长度，不是可写可不写；除非证据极少，否则正文至少写到目标下限的70%左右，不能主动缩到200字左右；"
-            "至少落到3-5处真实细节（如可见角色/场景/动作/画面文字/歌词/数字），"
-            "说清这些细节带来的氛围和前后呼应；"
-            "证据很少、画面很单一或视频极短时可70-150字，不要为凑字数编造动作、心理或深意；"
-            f"最长不超过{n}字"
-        )
-    return (
-        "按证据多少自然写：内容丰富时可写120-260字，带上2-3处真实细节；"
-        "短视频或单一镜头有一两处值得说的细节时，70-140字就好，像聊天一样回应，"
-        "不要为凑字数编造动作、心理或深意；"
-        f"最长不超过{n}字"
-    )
+    """The limit is based on actual evidence, not a quota to fill."""
+    n=int(max_len or 120)
+    target=min(n,25 if n<=80 else 40 if n<=100 else 60 if n<=180 else 100 if n<=250 else 150)
+    return (f"正文建议{target}至{n}字，最长{n}字。只讲一两处可核对的细节，讲完就停。"
+            "不写内部识别结论，不用固定感叹词开场。证据撑不起评论时留空。")
 
 
 # 输入消息总字符预算：防止 persona/知识库/记忆/上下文叠加后超过模型上下文窗口
@@ -474,6 +445,8 @@ class AIClient:
         # 最近一次视觉失败原因（脱敏后），供健康检查通知携带根因。
         self.last_vision_failure = ""
         self._vision_provider_fail_streak: dict[str, int] = {}
+        from .utils import resolve_path
+        self._vision_routing = VisionRouting(resolve_path(self.config.get('runtime_event_file') or 'data/ai_runtime_events.jsonl'))
 
         # 便宜档(terra)熔断状态：model -> 连续失败次数 / 冷却截止时间戳。
         # 目的：terra 偶发很慢或断连时，不要"每条消息都白试一次" —— 失败几次就熔断，
@@ -644,6 +617,8 @@ class AIClient:
                 name = str(item.get("name") or f"vision{i}").strip() or f"vision{i}"
                 if base_url and api_key and model:
                     providers.append({"name": name, "base_url": base_url, "api_key": api_key, "model": model})
+                    if item.get("proxy"):
+                        providers[-1]["proxy"] = str(item["proxy"])
         if not providers and self.fallback_vision_base_url and self.fallback_vision_api_key and self.fallback_vision_model:
             providers.append({
                 "name": str(self.config.get("fallback_vision_provider_name") or "rightapi"),
@@ -1287,7 +1262,7 @@ class AIClient:
         event_kind = call_kind(payload)
         def observed(success: bool, error=None):
             record_event(event_path, kind=event_kind, provider=url_base, model=model,
-                         success=success, error=error)
+                         success=success, error=error, purpose=_PURPOSE.get('') or '')
         def check_redirect(response: httpx.Response) -> None:
             if 300 <= response.status_code < 400:
                 self._redirect_blocked_until[url_base] = time.monotonic() + 1800
@@ -1563,7 +1538,7 @@ class AIClient:
             "没有【画面】证据时不要假装看过画面。"
             "证据里有【画面】【字幕】【音频】时，把它们按时间线融合成连贯的观看体验来理解，别分开罗列。"
             "字幕/音频/画面文字可能是外语，看懂后翻成中文理解，评论用中文写。"
-            "评论要具体：至少引用2-3个证据里的真实细节（画面角色/场景/动作、台词/音乐/语气、标题简介信息），说清为什么被打动；不写空话、不复述原文。"
+            "从能核对的操作、物件、台词里挑一个有趣的地方，不复述分析报告。"
             "像真人看完后在聊天，可联系东方角色/设定/梗但别硬套。"
             + PUBLIC_COMMENT_SAFETY_GUIDANCE
             + DAILY_INTERACTION_STYLE + COMMENT_POINT_GUIDANCE +
@@ -1574,7 +1549,7 @@ class AIClient:
             system += "\n" + persona_prompt
         if want_comment:
             system += ("\n注意：你现在写的是B站公开视频评论（不是私信闲聊）。"
-                       "正文要按目标长度写足、有具体细节；人设里针对闲聊的“简短/尽量删减/删掉一半”类规则在本任务不生效。")
+                       "按实际素材写一两处细节，篇幅是上限，不凑字数。")
         tasks = []
         if want_summary:
             tasks.append("summary: 100字以内概括视频讲什么和主要看点")
@@ -1608,11 +1583,11 @@ class AIClient:
         set_purpose("comment_gen")  # 成本归因标签
         if not evidence.strip():
             return ""
-        system = "你帮用户写 B站评论草稿。必须基于证据，不要营销、不要引流；没有【画面】证据时不要假装看过画面/动作/镜头，只能基于标题、简介、字幕、音频或视觉描述。不要出现AI辅助、AI生成、机器人等自我标识字样。不要使用markdown：不要用星号、井号、下划线等任何标记符号，直接输出纯文本。评论要写得具体有内容：至少提到2-3个从证据里看到的真实细节（画面里的角色/场景/动作、字幕或音频里的台词/音乐/语气、标题简介里的信息），说清自己被打动的点，不要写空话；语言自然、有镜头感，像真人认真看完后在聊天。若证据里已经出现明确角色名（尤其在画面分析、角色复核、标签、字幕中），评论优先直接写出角色名，不要退化成“绿色短发”“金发角色”“那个人”这类模糊代称；只有证据明确写了疑似/不确定时才用‘疑似某角色’。注意：字幕、音频转写、画面文字可能是英文或其他外语，请先看懂并翻译成中文理解，再用中文写评论（可以在评论中自然提及看懂的外语内容）。" + PUBLIC_COMMENT_SAFETY_GUIDANCE + DAILY_INTERACTION_STYLE + COMMENT_POINT_GUIDANCE + "只输出评论正文。"
+        system = "你帮用户写 B站评论草稿。必须基于证据，不要营销、不要引流；没有【画面】证据时不要假装看过画面/动作/镜头，只能基于标题、简介、字幕、音频或视觉描述。不要出现AI辅助、AI生成、机器人等自我标识字样。不要使用markdown：不要用星号、井号、下划线等任何标记符号，直接输出纯文本。选一个能核对的细节，写你对此的反应。角色名仅限已确认的身份，不确定就只写物件、操作或场景变化。注意：字幕、音频转写、画面文字可能是英文或其他外语，请先看懂并翻译成中文理解，再用中文写评论（可以在评论中自然提及看懂的外语内容）。" + PUBLIC_COMMENT_SAFETY_GUIDANCE + DAILY_INTERACTION_STYLE + COMMENT_POINT_GUIDANCE + "只输出评论正文。"
         if persona_prompt:
             system += "\n" + persona_prompt
             system += ("\n注意：你现在写的是B站公开视频评论（不是私信闲聊）。"
-                       "正文要按目标长度写足、有具体细节；人设里针对闲聊的“简短/尽量删减/删掉一半”类规则在本任务不生效。")
+                       "按实际素材写一两处细节，篇幅是上限，不凑字数。")
         user = f"标题：{title}\n证据：\n{evidence[:EVIDENCE_MAX_CHARS]}"
         if knowledge_text:
             user += f"\n\n可参考的东方Project/角色知识：\n{knowledge_text[:KNOWLEDGE_CHARS_FULL]}"
@@ -1731,6 +1706,10 @@ class AIClient:
         if not _vis_chain and self.vision_base_url and self.vision_api_key and self.vision_model:
             _vis_chain = [{"name": "primary", "base_url": self.vision_base_url,
                            "api_key": self.vision_api_key, "model": self.vision_model}]
+        _vis_chain = self._vision_routing.order([
+            provider for provider in _vis_chain
+            if time.time() >= self._premium_provider_blocked_until.get(self._provider_id(provider), 0)
+        ])
         for _vp in _vis_chain:
             _vp_id = self._provider_id(_vp)
             if time.time() < float(self._premium_provider_blocked_until.get(_vp_id, 0.0) or 0.0):
@@ -1812,6 +1791,7 @@ class AIClient:
                     base_url=provider_base,
                     api_key=provider_key,
                     timeout=TIMEOUT_VISION,
+                    **({"proxy": provider["proxy"]} if provider.get("proxy") else {}),
                 )
                 if raw:
                     if skipped:
@@ -1874,7 +1854,7 @@ class AIClient:
         if len(content) == 1:
             return ""
         messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": content}]
-        for provider in self._round_robin(providers):
+        for provider in providers:
             provider_name = str(provider.get("name") or "vision")
             provider_base = str(provider.get("base_url") or "").rstrip("/")
             provider_key = str(provider.get("api_key") or "").strip()
@@ -1892,6 +1872,7 @@ class AIClient:
                     base_url=provider_base,
                     api_key=provider_key,
                     timeout=180,
+                    **({"proxy": provider["proxy"]} if provider.get("proxy") else {}),
                 )
                 if raw:
                     return str(raw or "").strip()
@@ -2245,17 +2226,17 @@ class AIClient:
                     "以下是你正在看的B站视频：\n"
                     f"标题：{title}\n"
                     f"字幕/音频转写等文本证据：\n{evidence_text[:14000]}\n\n"
-                    "请像真的看完整个视频一样，视听结合地理解它：\n"
+                    "只根据实际给出的图片和文字来理解内容，不能假称完整看过或听过。\n"
                     "- 按顺序看这些图片（封面+关键帧，大致按时间线排列），理解画面里角色/场景/动作的先后变化；\n"
-                    "- 把画面和音频/字幕对照：同期画面配的什么台词/音乐，哪里呼应、哪里反差；\n"
-                    "- 理解叙事：开头、发展、结尾，情绪起伏和最打动人的瞬间；\n"
+                    "- 字幕和语音转写不代表听到了音乐，缺少对应时间时不要断言同步；\n"
+                    "- 缺少连续画面时不虚构情节、转场、动作顺序或结局；\n"
                     "- 注意：字幕/音频/画面文字可能是英文或其他外语，请先看懂、翻译成中文理解，再写评论；\n"
                     "然后写一条B站评论，要求：\n"
                     f"- {comment_style}\n"
                     f"- {PUBLIC_COMMENT_SAFETY_GUIDANCE}\n"
                     f"- {_comment_length_guidance(comment_max_len)}\n"
                     "- 不要使用markdown：不要用星号、井号、下划线等任何标记符号，直接输出纯文本\n"
-                    "- 像真人认真看完后随口聊，有具体细节（画面里的角色/场景/动作、字幕或音频里的台词/音乐/语气），有情绪起伏，可以有轻巧的转折或小吐槽\n"
+                    "- 像跟朋友聊起一处看点，具体、有趣，不套用固定感叹词开场\n"
                     "- 不要机械列举要点，不要用'首先/其次/最后'这类结构，不要写'氛围感拉满/太顶了'这种空洞网络词堆砌\n"
                     "- 不要营销、不要引流、不要出现AI辅助/AI生成等字样\n"
                     "- 只输出评论正文，不要任何解释或前后缀"

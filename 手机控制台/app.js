@@ -121,7 +121,10 @@ function renderStatus(data) {
   $("events").replaceChildren(...events.map(([key, value]) => row(key, number(value))));
   if (!rounds.length && !events.length) $("rounds").replaceChildren(row("记录", "过去 24 小时暂无轮次或事件"));
   const stale = data.stale_audio || {};
-  const environment = [row("磁盘剩余", data.disk_free_gb == null ? "—" : `${data.disk_free_gb} GB`), row("媒体缓存", `${(Number(stale.cache_bytes || 0) / 2**30).toFixed(2)} GB`), row("待清理音频", `${(Number(stale.bytes || 0) / 2**30).toFixed(2)} GB · ${number(stale.files || 0)} 个`)];
+  const complete = stale.complete !== false;
+  const environment = [row("磁盘剩余", data.disk_free_gb == null ? "—" : `${data.disk_free_gb} GB`), row("媒体缓存", complete ? `${(Number(stale.cache_bytes || 0) / 2**30).toFixed(2)} GB` : "盘点未完成"), row("待清理音频", complete ? `${(Number(stale.bytes || 0) / 2**30).toFixed(2)} GB · ${number(stale.files || 0)} 个` : "盘点未完成")];
+  if (stale.scanned_at) environment.push(row("媒体盘点", `${stale.scanned_at.replace("T", " ")}${stale.cached ? ` · 缓存 ${number(stale.cache_age_seconds || 0)} 秒` : ""}`));
+  if (stale.refresh_error) environment.push(row("盘点状态", complete ? "刷新失败，显示上次完整结果" : "盘点未完成，容量暂不可确认"));
   $("environment").replaceChildren(...environment);
 }
 

@@ -39,7 +39,7 @@ def command_matches(command: str, root: Path, mode: str) -> bool:
         if candidate.is_absolute() and candidate.resolve() == expected:
             tail = parts[index + 1:]
             if mode == 'supervisor':
-                return not tail or tail[0] in {'run', 'once', 'stop'}
+                return not tail or tail[0] in {'run', 'once', 'stop', 'resume', 'resume-once'}
             return any(x in MODE_ALIASES.get(mode, {mode}) for x in tail)
     return False
 

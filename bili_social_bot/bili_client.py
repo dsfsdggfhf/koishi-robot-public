@@ -10,6 +10,7 @@ import sqlite3
 import time
 import urllib.parse
 import uuid
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -18,6 +19,7 @@ import httpx
 import urllib.parse
 from bilibili_api import Credential, comment, favorite_list, session as bili_session, user, video
 from bilibili_api.comment import CommentResourceType
+from bilibili_api.exceptions import ResponseCodeException
 from bilibili_api.utils.picture import Picture
 
 from .utils import ensure_parent, extract_bvid, mask_secret, resolve_path
@@ -50,8 +52,67 @@ class StationPostItem:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+class FavoriteFolderLimit(RuntimeError):
+    """The platform declined creation. Existing folders may still be usable."""
+
+
 class OutboundDeliveryUnknown(RuntimeError):
     """The platform may have accepted an outbound message but the result is unknown."""
+
+
+@asynccontextmanager
+async def _favorite_lock(directory: Path):
+    """Serialize folder decisions across the local video and chat processes."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(directory / "lock.sqlite3", timeout=0)) as db:
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+                await asyncio.sleep(0.2)
+        yield
+
+
+def _favorite_receipt(row: dict, already: bool, result=None) -> dict:
+    return {"media_id": int(row.get("id") or row["media_id"]), "folder_name": row["title"],
+            "already_favorited": already, "result": result}
+
+
+def _search_video_target(row: dict, bvid: str) -> tuple[str, int]:
+    url = f"https://www.bilibili.com/video/{bvid}"
+    raw_cid = str(row.get("cid") or "").strip()
+    cid = int(raw_cid) if re.fullmatch(r"[1-9][0-9]{0,18}", raw_cid) else 0
+    part = "1"
+    arcurl = str(row.get("arcurl") or "")
+    if arcurl:
+        try:
+            link = urllib.parse.urlsplit(arcurl)
+            host = link.hostname
+        except ValueError:
+            return url, 0
+        paths = {f"/video/{bvid}"}
+        if row.get("aid"):
+            paths.add(f"/video/av{row['aid']}")
+        if (link.scheme not in ("", "http", "https") or host not in
+                {"www.bilibili.com", "m.bilibili.com", "bilibili.com"} or link.path.rstrip("/") not in paths):
+            return url, 0
+        parts = urllib.parse.parse_qs(link.query, keep_blank_values=True).get("p", ["1"])
+        if len(parts) != 1 or not re.fullmatch(r"[1-9][0-9]{0,8}", parts[0]):
+            return url, 0
+        part = parts[0]
+        if part != "1":
+            url += f"?p={part}"
+            # A bare archive CID can describe P1 even on a link to P2.
+            # Media will look up the requested part if the row doesn't label it.
+            if str(row.get("p")) != part:
+                cid = 0
+    if any(str(row[key]) != part for key in ("p", "page") if row.get(key) is not None):
+        cid = 0
+    return url, cid
 
 
 _MAX_IMAGE_DOWNLOAD_BYTES = 6 * 1024 * 1024
@@ -143,6 +204,7 @@ class BiliClient:
             pass
         self.cookie_file = resolve_path(cookie_file)
         self.min_gap_seconds = max(0, min_gap_seconds)
+        self._folder_create_after: dict[tuple[int, str], float] = {}
         self.credential: Credential | None = None
         self.cookies: dict[str, str] = {}
         self.uid: int | None = None
@@ -391,6 +453,7 @@ class BiliClient:
                 continue
             title = str(row.get("title") or "").replace("<em class=\"keyword\">", "").replace("</em>", "")
             duration = _duration_to_seconds(row.get("duration"))
+            url, cid = _search_video_target(row, bvid)
             items.append(VideoItem(
                 bvid=bvid,
                 aid=int(row.get("aid") or 0),
@@ -398,7 +461,8 @@ class BiliClient:
                 author=str(row.get("author") or ""),
                 duration=duration,
                 desc=str(row.get("description") or ""),
-                url=f"https://www.bilibili.com/video/{bvid}",
+                url=url,
+                cid=cid,
                 pic=str(row.get("pic") or ""),
                 raw=row,
             ))
@@ -661,12 +725,12 @@ class BiliClient:
             append_log("logs/bot.log", f"获取B站AI总结失败 {bvid}：{exc}", "WARN")
             return ""
 
-    async def get_dash_audio_url(self, item: VideoItem, page_index: int = 0) -> str:
+    async def get_dash_audio_url(self, item: VideoItem, page_index: int = 0, *, raise_on_error: bool = False) -> str:
         """直接获取 DASH 音频流 URL（最高质量），不经过 yt-dlp 解析整站。
 
         参考 astrbot_plugin_parser 的 extract_download_urls 思路：
         用 bilibili-api 的 get_download_url + 流检测器挑出最佳音频流。
-        失败返回空字符串。
+        默认失败返回空字符串；下载流程可接收原始错误来判断是否应停止。
         """
         if not self.credential:
             return ""
@@ -685,6 +749,8 @@ class BiliClient:
                 url = "https:" + url
             return url
         except Exception as exc:
+            if raise_on_error:
+                raise
             from .utils import append_log
             append_log("logs/bot.log", f"获取DASH音频流失败 {item.bvid}：{exc}", "WARN")
             return ""
@@ -1398,42 +1464,141 @@ class BiliClient:
         c = comment.Comment(oid=aid, type_=type_ or CommentResourceType.VIDEO, rpid=rpid, credential=self.credential)
         return await self._outbound(lambda: c.like(status=True))
 
-    async def favorite_video(self, item: VideoItem, folder_name: str) -> Any:
-        """Create (if needed) a daily-named favorite folder and add the video.
-
-        Returns the folder id and whether the video was already collected.
-        """
-        if not self.credential:
-            raise RuntimeError("未登录，不能收藏")
-        aid = item.aid
-        if not aid:
-            item = await self.get_video_meta(item.bvid)
-            aid = item.aid
+    async def _favorite_parts(self, name, v):
         await self.throttle()
-        folders = await favorite_list.get_video_favorite_list(self.uid or 0, credential=self.credential)
-        rows = (folders.get("data") or {}).get("list") or folders.get("list") or []
-        media_id = None
+        response = await favorite_list.get_video_favorite_list(self.uid, video=v, credential=self.credential)
+        data = response.get("data") if isinstance(response.get("data"), dict) else response
+        rows = data.get("list")
+        if rows is None and data.get("count") == 0:
+            rows = []
+        if not isinstance(rows, list):
+            raise RuntimeError("收藏夹列表不完整，无法确认收藏状态")
+        parts = {}
         for row in rows:
-            if str(row.get("title") or "").strip() == folder_name:
-                media_id = int(row.get("id") or row.get("media_id") or 0)
-                break
-        if not media_id:
-            await self.throttle()
-            created = await self._outbound(lambda: favorite_list.create_video_favorite_list(
-                title=folder_name,
-                introduction=f"每日自动收藏 {folder_name}",
-                private=True,
-                credential=self.credential,
-            ))
-            # 兼容两种返回结构：{id: ...} 或 {data: {id: ...}}
-            d = created.get("data") if isinstance(created.get("data"), dict) else created
-            media_id = int(d.get("id") or d.get("media_id") or 0)
-            if not media_id:
-                raise RuntimeError(f"创建收藏夹失败：{created}")
+            title = str(row.get("title") or "")
+            if title == name:
+                number = 1
+            else:
+                suffix = title.removeprefix(name + " ")
+                if suffix == title or not re.fullmatch(r"[0-9]{2,9}", suffix):
+                    continue
+                number = int(suffix)
+                if number < 2 or suffix != f"{number:02d}":
+                    continue
+            if (number in parts or int(row.get("id") or row.get("media_id") or 0) <= 0
+                    or str(row.get("fav_state")) not in {"0", "1"}):
+                raise RuntimeError(f"收藏夹「{title}」重复或状态不完整")
+            parts[number] = row
+        if parts and 1 not in parts:
+            raise RuntimeError(f"续夹存在但找不到原收藏夹「{name}」")
+        return parts
+
+    async def _favorite_write(self, marker: Path, write):
+        """Persist an intent before the platform request, including across a restart."""
+        if marker.exists():
+            raise OutboundDeliveryUnknown("上一次写入仍待平台确认")
+
+        async def guarded():
+            try:
+                marker.touch(exist_ok=False)
+            except FileExistsError:
+                raise OutboundDeliveryUnknown("上一次写入仍待平台确认") from None
+            try:
+                return await write()
+            except ResponseCodeException:
+                marker.unlink()
+                raise
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                marker.unlink()
+                raise
+            except Exception as exc:
+                raise OutboundDeliveryUnknown("平台写入回执不明") from exc
+
         await self.throttle()
+        return await self._outbound(guarded)
+
+    async def favorite_video(self, item: VideoItem, folder_name: str) -> dict:
+        """Add to the current volume, preserving membership and the original privacy."""
+        if not self.credential or not self.uid:
+            raise RuntimeError("未登录，不能收藏")
         v = video.Video(bvid=item.bvid, credential=self.credential)
-        result = await self._outbound(lambda: v.set_favorite(add_media_ids=[media_id]))
-        return {"media_id": media_id, "result": result}
+        root = resolve_path("data/favorite_writes") / str(int(self.uid))
+        series_key = hashlib.sha256(folder_name.encode("utf-8")).hexdigest()
+        add_marker = root / f"{series_key}.{v.get_aid()}.add"
+        async with _favorite_lock(root):
+            parts = await self._favorite_parts(folder_name, v)
+            full = 0
+            created = None
+            while True:
+                for row in parts.values():
+                    if str(row["fav_state"]) == "1":
+                        add_marker.unlink(missing_ok=True)
+                        return _favorite_receipt(row, True)
+                if add_marker.exists():
+                    raise OutboundDeliveryUnknown("上一次收藏仍待平台确认")
+                number = max(parts, default=0)
+                if not parts or number == full:
+                    new_number = number + 1
+                    title = folder_name if new_number == 1 else f"{folder_name} {new_number:02d}"
+                    private = bool(int(parts[1]["attr"]) & 1) if parts else True
+                    marker = root / f"{series_key}.{new_number}.create"
+                    key = (int(self.uid), title)
+                    if not marker.exists() and self._folder_create_after.get(key,0) > time.monotonic():
+                        raise FavoriteFolderLimit("此收藏夹因数量上限暂缓创建")
+                    try:
+                        await self._favorite_write(marker, lambda: favorite_list.create_video_favorite_list(
+                            title=title, introduction=f"每日自动收藏 {title}", private=private,
+                            credential=self.credential))
+                    except ResponseCodeException as exc:
+                        if exc.code != 11002:
+                            raise
+                        now = time.monotonic()
+                        self._folder_create_after = {k:end for k,end in self._folder_create_after.items() if end>now}
+                        self._folder_create_after[key] = now + 1800
+                        raise FavoriteFolderLimit("新建收藏夹达到数量上限，半小时后再试") from exc
+                    except OutboundDeliveryUnknown:
+                        pass  # Reconcile a lost creation receipt by exact name under the lock.
+                    try:
+                        parts = await self._favorite_parts(folder_name, v)
+                    except Exception as exc:
+                        raise OutboundDeliveryUnknown(f"收藏夹「{title}」创建结果待确认") from exc
+                    if new_number not in parts:
+                        raise OutboundDeliveryUnknown(f"收藏夹「{title}」创建结果待确认")
+                    if (int(parts[new_number]["attr"]) & 1) != int(private):
+                        raise RuntimeError(f"收藏夹「{title}」可见性与预期不一致")
+                    marker.unlink(missing_ok=True)
+                    created = new_number
+                    continue
+                row = parts[number]
+                if number > 1 and (int(row["attr"]) ^ int(parts[1]["attr"])) & 1:
+                    raise RuntimeError(f"续夹「{row['title']}」可见性与原夹不一致")
+                # A previous process may have lost a creation receipt. Its
+                # existence is now confirmed by the authenticated listing.
+                create_marker = root / f"{series_key}.{number}.create"
+                if number == 1 and create_marker.exists() and not (int(row["attr"]) & 1):
+                    raise RuntimeError(f"新建收藏夹「{folder_name}」应为私密")
+                create_marker.unlink(missing_ok=True)
+                media_id = int(row.get("id") or row["media_id"])
+                try:
+                    result = await self._favorite_write(add_marker, lambda: v.set_favorite(add_media_ids=[media_id]))
+                except ResponseCodeException as exc:
+                    if exc.code != 11211 or number == created:
+                        raise
+                    full = number
+                    parts = await self._favorite_parts(folder_name, v)
+                    continue
+                except OutboundDeliveryUnknown as exc:
+                    try:
+                        checked = await self._favorite_parts(folder_name, v)
+                    except Exception:
+                        raise exc
+                    for found in checked.values():
+                        if str(found["fav_state"]) == "1":
+                            add_marker.unlink(missing_ok=True)
+                            return _favorite_receipt(found, False)
+                    raise
+                add_marker.unlink()
+                return _favorite_receipt(row, False, result)
 
     def cookie_summary(self) -> dict[str, str]:
         secret_keys = {

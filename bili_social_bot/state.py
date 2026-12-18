@@ -34,7 +34,8 @@ def _history_safe_item(item: Any) -> dict[str, Any]:
         key_s = str(key)
         if isinstance(value, str):
             redacted = _HISTORY_SECRET_RE.sub("[REDACTED]", value)
-            if key_s.lower() in _HISTORY_TEXT_FIELDS and redacted:
+            if (key_s.lower() in _HISTORY_TEXT_FIELDS and redacted
+                    and not re.fullmatch(r"\[文本已脱敏 chars=\d+ bytes=\d+\]",redacted)):
                 redacted = (
                     f"[文本已脱敏 chars={len(redacted)} "
                     f"bytes={len(redacted.encode('utf-8', errors='replace'))}]"
@@ -42,6 +43,16 @@ def _history_safe_item(item: Any) -> dict[str, Any]:
             out[key] = redacted
         else:
             out[key] = value
+    if item.get("action") in {"comment_auto_reply","dynamic_comment_reply","at_reply"}:
+        reply = str(item.get("reply") or "")
+        if reply and not reply.startswith("[文本已脱敏"):
+            from .reply_style import fingerprint,intent,followup_signal,correction_veto
+            out["reply_chars"] = len(reply)
+            out["reply_intent"] = intent(str(item.get("incoming") or ""))
+            out["incoming_signal"] = followup_signal(str(item.get("incoming") or ""))
+            if out["reply_intent"]=="correction":
+                out["correction_veto"]=correction_veto(str(item.get("incoming") or ""))
+            out["reply_signature"] = fingerprint(reply)
     return out
 
 
@@ -676,7 +687,7 @@ class BotState:
         """记录"整套分析做完、最终却没能发出评论"的视频，避免反复付费分析同一支。
 
         背景（2026-09-11 实测）：丢弃率从 08 月底的 2% 涨到 09-10 的 52%，
-        而 BV1U9t66iEge 这类视频被完整分析后丢弃了 5 次 —— 每次都是全额付费
+        而 某视频 这类视频被完整分析后丢弃了 5 次 —— 每次都是全额付费
         （视觉增强 + 角色识别 + 生成 + 质量门重试），产出为零。跨轮/跨规则
         记住"这支不值得再花钱"，冷却期内直接不进入候选。
         """
@@ -789,7 +800,7 @@ class BotState:
             latest.setdefault("commented_videos", {})[bvid] = now_iso()
             latest.setdefault("commenting_videos", {}).pop(bvid, None)
             history = latest.setdefault("history", [])
-            history.append({"time": now_iso(), **history_item})
+            history.append({"time": now_iso(), **_history_safe_item(history_item)})
             del history[:-1000]
             latest["last_action_at"] = now_iso()
             save_json_atomic(self.path, latest)
@@ -805,7 +816,7 @@ class BotState:
             latest.setdefault("commented_videos", {})[bvid] = stamp
             latest.setdefault("commenting_videos", {}).pop(bvid, None)
             history = latest.setdefault("history", [])
-            history.append({"time": stamp, **history_item})
+            history.append({"time": stamp, **_history_safe_item(history_item)})
             del history[:-1000]
             latest["last_action_at"] = stamp
             save_json_atomic(self.path, latest)

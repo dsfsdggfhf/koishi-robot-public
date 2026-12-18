@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -11,7 +12,12 @@ import shutil
 import signal
 import subprocess
 import threading
+import tempfile
+from functools import lru_cache
+from . import frame_ocr, scene_checks, scene_selection, video_quality
 import uuid
+from urllib.parse import parse_qs, urlsplit
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -56,6 +62,61 @@ def _no_window_kwargs() -> dict[str, Any]:
         return {}
 
 
+def _media_page_number(item: VideoItem) -> int:
+    values = parse_qs(urlsplit(item.url or "").query, keep_blank_values=True).get("p", ["1"])
+    if len(values) != 1 or not re.fullmatch(r"[1-9][0-9]*", values[0]):
+        raise ValueError("视频分P参数无效")
+    return int(values[0])
+
+
+async def _resolve_media_cid(client: BiliClient, item: VideoItem) -> int:
+    if int(item.cid or 0) > 0:
+        return int(item.cid)
+    page = _media_page_number(item)
+    meta = await client.get_video_meta(item.bvid)
+    if meta.bvid != item.bvid:
+        raise ValueError("视频详情与请求的视频不一致")
+    pages = meta.raw.get("pages") or []
+    for index, part in enumerate(pages, start=1):
+        if isinstance(part, dict) and int(part.get("page") or index) == page:
+            return max(0, int(part.get("cid") or 0))
+    if pages or page != 1:
+        raise ValueError("视频详情未列出指定分P")
+    return max(0, int(meta.cid or 0))
+
+
+def _raise_for_media_restriction(exc: Exception) -> None:
+    # Exclude opaque video IDs and signed URLs from numeric status matching.
+    msg = re.sub(r"https?://\S+|BV[a-zA-Z0-9]+", "", str(exc), flags=re.I).lower()
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if (status in {401, 403, 404, 412, 429, 451} or _is_risk_block_error(msg)
+            or re.search(r"\b(?:http(?: error)?|status(?: code)?)\s*[:=]?\s*(?:401|404|451)\b", msg)
+            or re.search(r"(?<!\d)(?:429|-352|-101|-10403|-404|-509)(?!\d)", msg)
+            or any(s in msg for s in ("too many requests", "login required", "members-only",
+                                       "premium-only", "only available to premium", "geo-restricted",
+                                       "付费", "大会员", "权限不足", "地区限制", "版权限制",
+                                       "需要登录", "请先登录", "充电专属", "视频已删除"))):
+        raise _RiskControlBlocked("平台限制获取媒体，停止本轮下载") from exc
+
+
+@contextmanager
+def _bilidown_preflight_lock(folder: Path):
+    """Release the pre-submit queue check automatically if a worker exits."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "preflight.lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise _BilidownPending("其他工作进程正在核对同一分P") from exc
+        yield
+
+
 @dataclass
 class MediaAnalysis:
     bvid: str
@@ -79,6 +140,15 @@ class MediaAnalysis:
     # character sample matching and high-precision role verification.
     storyboard_paths: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    focus_seconds: int | None = None
+    focus_audio: str = ""
+    focus_vision: str = ""
+    comment_limit: int = 0
+    # None is reserved for legacy/manual analyses. Count frames behind successful
+    # visual descriptions, never a character vote or an unprocessed local file.
+    described_frames: int | None = None
+    # Local comparison only. These lines are never included in model context.
+    screen_lines: dict[str, str] = field(default_factory=dict)
 
     @property
     def evidence(self) -> str:
@@ -112,20 +182,58 @@ class MediaAnalysis:
         }
 
 
-_WD_TAGGER = None
+class _IdleModelCache:
+    """Reuse models within a batch, then release the cache after five idle minutes."""
 
+    def __init__(self, idle_seconds=300):
+        self._idle_seconds = idle_seconds
+        self._models = {}
+        self._lock = threading.Lock()
+        self._users = 0
+        self._timer = None
 
-def _wd_tagger_singleton():
-    """本地 WD14 打标器单例（首次调用才加载 ONNX；缺失/失败静默返回 None）。"""
-    global _WD_TAGGER
-    if _WD_TAGGER is None:
+    @contextmanager
+    def borrow(self, key, load):
+        with self._lock:
+            if key not in self._models:
+                self._models[key] = load()
+            model = self._models[key]
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            self._users += 1
         try:
-            from .wd_tagger import WDTagger
-            t = WDTagger()
-            _WD_TAGGER = t if t.available() else False
-        except Exception:
-            _WD_TAGGER = False
-    return _WD_TAGGER or None
+            yield model
+        finally:
+            with self._lock:
+                self._users -= 1
+                if self._users == 0:
+                    self._timer = threading.Timer(self._idle_seconds, self._expire)
+                    self._timer.daemon = True
+                    self._timer.start()
+
+    def _expire(self):
+        with self._lock:
+            # A cancelled timer may already be waiting for the lock.
+            if self._timer is threading.current_thread():
+                self._models.clear()
+                self._timer = None
+
+
+# FFmpeg reads decoder options before the input. Bound parallelism for local keyframes.
+_FRAME_THREAD_OPTIONS = ("-threads", "2", "-filter_threads", "1")
+
+_WD_MODELS = _IdleModelCache()
+_WHISPER_MODELS = _IdleModelCache()
+
+
+def _borrow_wd_tagger():
+    def load():
+        from .wd_tagger import WDTagger
+        tagger = WDTagger()
+        return tagger if tagger.available() else None
+
+    return _WD_MODELS.borrow("wd14", load)
 
 
 class MediaAnalyzer:
@@ -238,50 +346,32 @@ class MediaAnalyzer:
         out["adaptive_keyframes_effective"] = target
         out["adaptive_keyframes_reason"] = ",".join(reasons)
 
-        if bool(out.get("adaptive_comment_length_enabled", False)) and not out.get("_explicit_comment_max_length_override"):
-            length_map = out.get("adaptive_comment_length_by_keyframes") or {}
-            if not isinstance(length_map, dict):
-                length_map = {}
-            defaults = {40: 550, 48: 650, 60: 700}
-            # 选不超过当前关键帧档位的最高评论长度档；例如 72 帧仍按 60 档 700 字。
-            selected_len = None
-            for tier in sorted(defaults):
-                raw = length_map.get(str(tier), length_map.get(tier, defaults[tier]))
-                try:
-                    val = int(raw)
-                except Exception:
-                    val = defaults[tier]
-                if target >= tier:
-                    selected_len = val
-            if selected_len is None:
-                selected_len = int(out.get("comment_max_length", defaults[40]) or defaults[40])
-            try:
-                floor_len = int(out.get("adaptive_comment_length_min", 300) or 300)
-            except Exception:
-                floor_len = 300
-            try:
-                cap_len = int(out.get("adaptive_comment_length_max", 800) or 800)
-            except Exception:
-                cap_len = 800
-            selected_len = max(floor_len, min(int(selected_len), cap_len))
-            out["comment_max_length"] = selected_len
-            out["adaptive_comment_length_effective"] = selected_len
-            out["adaptive_comment_length_reason"] = f"keyframes={target}"
-            reasons.append(f"comment_len={selected_len}")
-
+        # Decide writing length after extraction, not from the requested frame count.
         try:
             analysis.notes.append(f"自适应关键帧：{target}（{out['adaptive_keyframes_reason']}）")
-            if out.get("adaptive_comment_length_effective"):
-                analysis.notes.append(f"自适应评论长度：{out['adaptive_comment_length_effective']}（{out.get('adaptive_comment_length_reason', '')}）")
             self.logger(f"自适应关键帧：{item.bvid} → {target}（{out['adaptive_keyframes_reason']}）")
-            if out.get("adaptive_comment_length_effective"):
-                self.logger(f"自适应评论长度：{item.bvid} → {out['adaptive_comment_length_effective']} 字")
         except Exception:
             pass
         return out
 
     async def analyze(self, client: BiliClient, item: VideoItem, rule: dict[str, Any] | None = None,
                       knowledge_text: str | None = None, persona_prompt: str | None = None) -> MediaAnalysis:
+        page = _media_page_number(item)
+        worker = self
+        if page > 1:
+            # Legacy BV-only frame and audio caches belong to P1.
+            worker = copy.copy(self)
+            worker._shared_media_root = self.cache_dir
+            worker.cache_dir = self.cache_dir / "pages" / f"p{page}"
+            worker.cache_dir.mkdir(parents=True, exist_ok=True)
+        return await worker._analyze(client, item, rule, knowledge_text, persona_prompt)
+
+    @property
+    def _download_root(self) -> Path:
+        return getattr(self, "_shared_media_root", self.cache_dir)
+
+    async def _analyze(self, client: BiliClient, item: VideoItem, rule: dict[str, Any] | None,
+                       knowledge_text: str | None, persona_prompt: str | None) -> MediaAnalysis:
         rule = rule or {}
         cfg = dict(self.config)
         rule_media = rule.get("media_understanding") or {}
@@ -291,8 +381,6 @@ class MediaAnalyzer:
         # adaptive 40/60 policy unless the rule explicitly opts into adaptive.
         if "max_keyframes" in rule_media and "adaptive_keyframes_enabled" not in rule_media:
             cfg["_explicit_max_keyframes_override"] = True
-        if "comment_max_length" in rule_media and "adaptive_comment_length_enabled" not in rule_media:
-            cfg["_explicit_comment_max_length_override"] = True
         # per-call 覆盖（用于并发分析时避免共享属性被互相改写）；None 则用实例默认
         kt = self.knowledge_text if knowledge_text is None else knowledge_text
         pp = self.persona_prompt if persona_prompt is None else persona_prompt
@@ -326,7 +414,19 @@ class MediaAnalyzer:
         if not cfg.get("enabled", self.enabled):
             return analysis
 
-        if cfg.get("use_subtitles", True):
+        needs_bilidown = ((cfg.get("bilidown") or {}).get("enabled") and cfg.get("extract_keyframes")
+                          and not cfg.get("use_segment_download", True))
+        later_part = _media_page_number(item) > 1
+        if not item.cid and (needs_bilidown or later_part):
+            try:
+                item.cid = await _resolve_media_cid(client, item)
+            except ValueError:
+                raise
+            except Exception as exc:
+                _raise_for_media_restriction(exc)
+                analysis.notes.append("本轮未取得分P编号")
+
+        if cfg.get("use_subtitles", True) and (item.cid or not later_part):
             try:
                 analysis.subtitle_text = await client.get_subtitle_text(
                     item,
@@ -345,6 +445,7 @@ class MediaAnalyzer:
         jiji_video_path = self._find_jijidown_video(item, cfg, analysis)
         managed_video_path = jiji_video_path
         video_path = jiji_video_path
+        full_download_attempted = False
         managed_audio_ready = not bool(cfg.get("transcribe_audio", False))
 
         # Cover image is cheap and often useful.
@@ -401,6 +502,7 @@ class MediaAnalyzer:
                     if video_path:
                         managed_video_path = video_path
                     else:
+                        full_download_attempted = True
                         video_path = await self._download_video(item, cfg, analysis)
                     if video_path:
                         frames = await self._extract_keyframes(video_path, item, cfg, analysis)
@@ -447,6 +549,8 @@ class MediaAnalyzer:
                     analysis.audio_text = ""
                 if analysis.audio_text:
                     self.logger(f"音频转写完成：{item.bvid}，{len(analysis.audio_text)} 字")
+            except _RiskControlBlocked:
+                raise
             except Exception as exc:
                 analysis.notes.append(f"音频转写失败：{exc}")
                 self.logger(f"音频转写失败 {item.bvid}：{exc}", "WARN")
@@ -457,7 +561,7 @@ class MediaAnalyzer:
 
         # 听力增强：B站官方 AI 总结（零成本，参考 astrbot_plugin_parser 的 AI 总结方案）。
         # 与 whisper 转写互补：转写给原文，AI总结给结论；失败静默跳过。
-        if cfg.get("use_ai_conclusion", True):
+        if cfg.get("use_ai_conclusion", True) and (item.cid or not later_part):
             try:
                 conclusion = await client.get_ai_conclusion(item.bvid, item.cid)
                 if conclusion:
@@ -470,12 +574,9 @@ class MediaAnalyzer:
         # 若分段抽帧没拿到帧且仍需关键帧，回退完整下载抽帧。
         # 注意：只能用「路径段 == frames」精确判断（"/frames/xxx"），
         # 否则 page_first_frames 目录也会命中 "frames" 子串，导致兜底永不触发。
-        has_frames = any(
-            ("/frames/" in str(p).replace("\\", "/")) or str(p).replace("\\", "/").endswith("/frames")
-            for p in analysis.image_paths
-        )
-        if cfg.get("extract_keyframes", False) and not has_frames:
-            if not video_path:
+        has_frames = any(scene_selection.is_frame(p) for p in analysis.image_paths)
+        if cfg.get("extract_keyframes", False) and not has_frames and not video_path:
+            if not video_path and not full_download_attempted:
                 jiji_cfg = cfg.get("jijidown") or {}
                 if jiji_cfg.get("enabled", False) and not jiji_cfg.get("fallback_to_builtin_downloader", True):
                     analysis.notes.append("没有找到唧唧下载文件，且已关闭内置下载兜底")
@@ -485,9 +586,15 @@ class MediaAnalyzer:
                 frames = await self._extract_keyframes(video_path, item, cfg, analysis)
                 analysis.image_paths.extend(frames)
 
+        focus_frames = []
+        board_sources: dict[str, tuple[str, ...]] = {}
+        analysis.described_frames = 0
+        if video_path and cfg.get("focus_seconds") is not None:
+            focus_frames = await self._extract_focus(video_path, item, cfg, analysis)
+
         if cfg.get("storyboard_enabled", False):
             try:
-                analysis.storyboard_paths = self._build_storyboards(item.bvid, analysis.image_paths, cfg)
+                analysis.storyboard_paths = self._build_storyboards(item.bvid, analysis.image_paths, cfg, board_sources)
                 if analysis.storyboard_paths:
                     analysis.notes.append(f"故事板拼图：{len(analysis.storyboard_paths)} 张")
             except Exception as exc:
@@ -566,7 +673,8 @@ class MediaAnalyzer:
                     use_seg = bool(cfg.get("segmented_vision", True)) and len(vision_input_paths) >= 12
                     if use_seg:
                         # 有故事板时前几张已覆盖全片；无故事板时也要均匀抽样，避免整体印象只看开头。
-                        selected_images = (vision_input_paths[:4] if analysis.storyboard_paths else _select_full_span_images(
+                        selected_images = (_pick_evenly_spaced(analysis.storyboard_paths,4) if len(analysis.storyboard_paths)>=4 else
+                                           vision_input_paths[:4] if analysis.storyboard_paths else _select_full_span_images(
                             vision_input_paths,
                             4,
                             keep_leading=1,
@@ -579,6 +687,18 @@ class MediaAnalyzer:
                         )
                     self.logger(f"开始视觉分析：{item.bvid}，图片 {len(selected_images)} 张，模型 {self.ai.vision_model}" + ("（全景模式）" if use_seg else ""))
                     _vision_prompt = str(cfg.get("vision_prompt") or "请分析这些 B站视频封面/关键帧，提取画面文字、角色/人物、场景、动作、PPT要点和可见主题。不要编造看不到的内容。")
+                    _vision_prompt += ("\n封面和首图不代表事件。按拼图编号、前后画面比较同一人物的表情、道具数量和动作。"
+                                       "按同一场景给出动作前的预期、实际结果和一处能看清的反应。"
+                                       "同镜头下区分谁在动、谁在旁观。无法辨认就只写动作。"
+                                       "抄字须看清原文。不要把拼图序号当成原片帧号。")
+                    if focus_frames:
+                        # Keep the same image/call budget. External instructions and
+                        # the question itself never go into the video analysis.
+                        focused = _focus_selection(focus_frames, cfg["focus_seconds"], len(selected_images))
+                        selected_images = ([p for _,p in focused]+selected_images)[:len(selected_images)]
+                        seconds = "、".join(str(t) for t,_ in focused)
+                        _vision_prompt = (f"前{len(focused)}张依次是第{seconds}秒。请先用【片段】描述这几张可见的细节，"
+                                          "用【全片】标记其余图片的分析，不混淆两组，无法辨认就留空。" + _vision_prompt)
                     vision = ""
                     if bool(cfg.get("two_pass_recognition", True)):
                         # 两步识别：第一遍只看画面写“可见外观特征”（不给角色库，避免先入为主），
@@ -609,8 +729,14 @@ class MediaAnalyzer:
                             prompt=_vision_prompt,
                             reference_text=character_ref,
                         )
+                    if focus_frames and vision:
+                        snippet = re.search(r"【片段】(.{1,1000}?)【全片】", vision, re.S)
+                        if snippet:
+                            analysis.focus_vision = snippet[1].strip()
+                            vision = vision[snippet.end():].strip()
                     analysis.vision_text = vision
                     if vision:
+                        analysis.described_frames = len(scene_selection.covered(selected_images,board_sources))
                         self.logger(f"视觉分析完成：{item.bvid}，{len(vision)} 字")
                 except Exception as exc:
                     analysis.notes.append(f"图片/画面分析失败：{exc}")
@@ -624,7 +750,8 @@ class MediaAnalyzer:
                     # Retry may replace raw keyframes; rebuild storyboards and model-input list
                     # so the following segmented pass never references stale/deleted frames.
                     if cfg.get("storyboard_enabled", False):
-                        analysis.storyboard_paths = self._build_storyboards(item.bvid, analysis.image_paths, cfg)
+                        board_sources.clear()
+                        analysis.storyboard_paths = self._build_storyboards(item.bvid, analysis.image_paths, cfg, board_sources)
                     vision_input_paths = _vision_images_for_model(analysis.image_paths, analysis.storyboard_paths, cfg)
 
         # ===== 视觉加强：分段深度分析（前/后两段，控制token消耗）=====
@@ -636,18 +763,18 @@ class MediaAnalyzer:
             try:
                 # 分段视觉的输入 = 故事板 + 精选细节帧。故事板负责时间线，
                 # 细节帧负责角色/OCR，避免把 40~60 张原图全部送进模型导致费用和延迟飙升。
-                imgs = vision_input_paths
+                imgs = scene_selection.chronological(vision_input_paths,analysis.image_paths,board_sources)
                 if len(imgs) >= IMAGE_SEGMENTED_MIN:
                     half = max(1, len(imgs) // 2)
                     batches = [imgs[:half], imgs[half:]]
-                    labels = ["视频前半部分", "视频后半部分"]
+                    labels = ["较早一组", "较晚一组"]
                     seg_parts: list[str] = []
                     for batch, label in zip(batches, labels):
                         if not batch:
                             continue
                         seg_prompt = (
-                            f"这是B站视频的{label}画面（封面/关键帧，按时间顺序）。请聚焦分析这部分：\n"
-                            "1) 出现的角色（对照特征说出名字）和场景 2) 发生的动作/事件 3) 画面文字（英文要翻译）\n"
+                            f"这是同一视频的{label}。拼图与单张有重复，参考拼图编号，不把封面当剧情。\n"
+                            "找一处从铺垫到意外结果的变化。用同一镜头的外观关联人物和动作，读不清的字留空。\n"
                             "用中文，150字内，只描述看得到的。"
                         )
                         seg = await self.ai.describe_images(
@@ -662,6 +789,7 @@ class MediaAnalyzer:
                         # 视觉文本以分段详细版为主（覆盖更全）
                         if len(combined) > len(analysis.vision_text or ""):
                             analysis.vision_text = combined
+                            analysis.described_frames = len(scene_selection.covered(imgs,board_sources))
                             analysis.notes.append(f"视觉分段深度分析：{len(combined)} 字（{len(seg_parts)}段）")
                             self.logger(f"视觉分段分析完成：{item.bvid}，{len(combined)} 字")
             except Exception as exc:
@@ -691,18 +819,21 @@ class MediaAnalyzer:
                 self.logger(f"中转站GPT视觉增强跳过（premium冷却中）{item.bvid}", "WARN")
             else:
                 try:
-                    sel = _select_full_span_images(analysis.image_paths, 4, keep_leading=1)
+                    scenes = [p for p in analysis.image_paths if scene_selection.is_frame(p)]
+                    sel = scene_selection.highlights(scenes, 4) if scenes else analysis.image_paths[:1]
                     enhance = await self.ai.describe_images_premium(
                         sel,
                         prompt=(
-                            "这是B站视频的封面和关键帧（按时间顺序）。请像真的看视频一样理解："
-                            "1) 画面里有什么角色/场景/动作 2) 整体在讲什么故事或主题 3) 最突出的亮点。"
+                            "这是按先后抽取的不连续画面。单图只描述静态内容。"
+                            "找同一镜头内的人物、动作和物件，再对照相邻画面里哪件事发生了变化。"
+                            "优先写最有趣的转折、失误或反应。不要替人物取名，不根据常识补台词、招牌、剧情或动机。"
                             "300字内，简洁有力。"
                         ),
                         max_tokens=400,
                         cheap=bool(cfg.get("premium_vision_cheap", True)),  # 默认走便宜档 terra，失败自动回退旗舰
                     )
                     if enhance:
+                        analysis.described_frames = max(analysis.described_frames or 0,len(scene_selection.covered(sel,{})))
                         # 前面已经做过高风险角色复核；整片理解不能覆盖那份结果。
                         analysis.premium_vision_text = (
                             analysis.premium_vision_text + "\n\n【整片理解】\n" + enhance
@@ -727,18 +858,28 @@ class MediaAnalyzer:
             except Exception as exc:
                 analysis.notes.append(f"角色投票识别失败：{str(exc)[:80]}")
 
+        if (want_comment or want_summary) and analysis.described_frames and cfg.get('screen_ocr', True):
+            analysis.screen_lines = await asyncio.to_thread(frame_ocr.read_screen, analysis, self.cache_dir)
+            if analysis.screen_lines:
+                analysis.notes.append(f"本地读字复核覆盖 {len(analysis.screen_lines)} 张画面")
+
         ai_throttle = False  # 本视频 AI 生成是否遇到上游限流/过载（抑制重复付费调用）
         budgets = _quality_budgets(cfg)
-        # 评论生成本体需要按目标长度给足 token：550/650/700 字目标如果还用 620 的
-        # 合并预算，会被 JSON(summary+comment+share_reason) 瓜分截断，导致模型写不到
-        # 目标长度而反复被质量门拦截。这里按 comment_max_length*1.8 放大（封顶1600）。
-        _comment_cfg_len = int(cfg.get("comment_max_length", 120) or 120)
+        ev = video_quality.evidence(item,analysis,cfg.get("comment_max_length", 500))
+        _eff_comment_len = ev.limit
+        analysis.comment_limit = ev.limit if want_comment else 0
+        if want_comment:
+            analysis.notes.append(f"评论依据：视频帧{ev.frames}张，字幕及转写{ev.words}字，上限{ev.limit}字")
+            if not ev.usable:
+                analysis.notes.append("只有封面、首图或元数据，跳过模板和观后评论")
+                want_comment = False
+            else:
+                cfg["comment_max_length"] = ev.limit
+                recent = video_quality.style_hint(rule.get("_recent_comment_marks",()))
+                cfg["comment_style"] = recent + ev.instruction() + str(cfg.get("comment_style") or "")
         gen_budget = int(budgets.get("max_tokens") or 620)
-        if want_comment and int(_comment_cfg_len or 0) >= 420:
-            gen_budget = max(gen_budget, min(1600, int(_comment_cfg_len * 1.8)))
-        # 评论目标长度：保持规则配置值（曾对“无字幕且无音频”自动降级到约 72%，
-        # 主人反馈评论因此明显变短，已取消降级；防编造由【证据说明】脚注+看点纪律负责）。
-        _eff_comment_len = int(_comment_cfg_len or 0)
+        if want_comment and ev.limit >= 420:
+            gen_budget = max(gen_budget, int(ev.limit * 1.8))
         compact_evidence = _compact_evidence(
             analysis,
             metadata_chars=budgets["metadata"],
@@ -839,7 +980,7 @@ class MediaAnalyzer:
                     if want_comment and not analysis.comment_draft:
                         analysis.comment_draft = await self.ai.generate_comment(
                             item.title,
-                            (identity_context(analysis.role_identity) + "\n" + analysis.summary) if analysis.summary else compact_evidence,
+                            compact_evidence,
                             style=str(cfg.get("comment_style") or "自然、简短、真诚，像认真看过后的普通评论"),
                             max_len=_eff_comment_len,
                             persona_prompt=pp,
@@ -892,7 +1033,7 @@ class MediaAnalyzer:
                     elif want_comment and not analysis.comment_draft:
                         analysis.comment_draft = await self.ai.generate_comment(
                             item.title,
-                            (identity_context(analysis.role_identity) + "\n" + analysis.summary) if analysis.summary else compact_evidence,
+                            compact_evidence,
                             style=str(cfg.get("comment_style") or "自然、简短、真诚，像认真看过后的普通评论"),
                             max_len=_eff_comment_len,
                             persona_prompt=pp,
@@ -905,74 +1046,26 @@ class MediaAnalyzer:
                     analysis.notes.append(f"AI生成重试仍失败：{str(exc2)[:120]}")
                     self.logger(f"AI生成重试仍失败 {item.bvid}：{str(exc2)[:150]}", "WARN")
 
-        # AI 完全失败时的兜底：只有当没有视觉/字幕证据时才用模板；
-        # 有丰富证据却生成失败时宁可留空（上层跳过），不发空话模板。
-        # ===== 评论质量门：确保每次评论都是高质量（具体细节+证据相关）=====
-        # 兜底档（DeepSeek）生成的评论实测更容易写到 480~500 字，给它更严的长度下限，
-        # 避免"降级那天评论整体变短"（只影响兜底档，premium/订阅档不受影响）。
-        _gen_tier = ""
-        try:
-            _gen_tier = str(getattr(self.ai, "text_tier", lambda: "")() or "")
-        except Exception:
-            _gen_tier = ""
-        _len_floor = int(cfg.get("fallback_min_comment_length", 520) or 520) if _gen_tier == "deepseek" else 0
-        if _len_floor:
-            self.logger(f"兜底档生成，评论长度下限提高到 {_len_floor} 字 {item.bvid}")
-        if want_comment and analysis.comment_draft and self.ai.available():
-            quality = _comment_quality(analysis.comment_draft, analysis,
-                                       int(cfg.get("comment_max_length", 120) or 120),
-                                       min_len_floor=_len_floor)
-            if not quality:
-                # 质量不达标 → 重新生成一次（强调具体细节）
-                self.logger(f"评论质量门未过（{quality.reason}），重新生成 {item.bvid}", "WARN")
-                try:
-                    # 只写评论的独立调用：不再跟 summary/share_reason 抢预算，max_tokens 也按
-                    # 长目标放大（见 ai.generate_comment），避免思维链吃完后被截断再次失败。
-                    retry_draft = await self.ai.generate_comment(
-                        item.title,
-                        (identity_context(analysis.role_identity) + "\n" + analysis.summary) if analysis.summary else compact_evidence,
-                        style=(str(cfg.get("comment_style") or "自然、真诚")
-                               + "。必须引用证据里的具体细节：画面中可见的角色/场景/动作/文字，或音频/字幕里的具体台词、歌名、数字，至少两处，禁止空泛。"),
-                        max_len=_eff_comment_len,
-                        persona_prompt=pp,
-                        knowledge_text=kt,
-                    )
-                    if retry_draft and _comment_quality(retry_draft, analysis, int(cfg.get("comment_max_length", 120) or 120), min_len_floor=_len_floor):
-                        analysis.comment_draft = retry_draft
-                        analysis.notes.append("质量门：重新生成后通过")
-                    else:
-                        # 两次都不达标时的处理（2026-09-11 策略变更）：
-                        # 旧逻辑"有证据就不发"，导致丢弃率从 2% 涨到 52% —— 上游
-                        # 分析（视觉增强/角色识别/两次生成）的钱已经花掉，整条丢弃
-                        # 等于全部白花。现在改为**降级采用**：两个稿子里选较长的那个，
-                        # 只要不低于下限就发出去；只有明显太短才真正放弃。
-                        has_ev = bool(analysis.premium_vision_text or analysis.vision_text or analysis.subtitle_text or analysis.audio_text or analysis.ai_conclusion_text)
-                        _floor = int(cfg.get("quality_gate_degraded_min_chars", 260) or 0)
-                        _best = _pick_degraded_draft(retry_draft, analysis.comment_draft, _floor)
-                        if _best:
-                            analysis.comment_draft = _best
-                            analysis.notes.append(
-                                f"质量门：两次未达标，降级采用较长稿（{len(_best)} 字 ≥ 下限 {_floor}）"
-                            )
-                            self.logger(
-                                f"评论质量门两次未达标，降级采用 {len(_best)} 字稿 {item.bvid}",
-                                "WARN",
-                            )
-                        elif has_ev:
-                            analysis.notes.append("质量门：两次生成均不达标且有证据，跳过发布")
-                            self.logger(f"评论两次未达质量标准，跳过 {item.bvid}", "WARN")
-                            analysis.comment_draft = ""
-                        else:
-                            analysis.notes.append("质量门：两次未达标但无证据，保留第二次结果")
-                            if retry_draft:
-                                analysis.comment_draft = retry_draft
-                except Exception as exc:
-                    analysis.notes.append(f"质量门重试失败：{str(exc)[:100]}")
-                    # 重试失败保留原稿（可能只是偏泛，聊胜于无？不——有证据时仍应坚持质量）
-                    if analysis.premium_vision_text or analysis.vision_text or analysis.subtitle_text or analysis.audio_text or analysis.ai_conclusion_text:
-                        pass  # 保留原稿，最后一道门在 bot.py 再拦
-            else:
-                analysis.notes.append("质量门：通过")
+        # One existing repair opportunity. Never pick a longer rejected draft
+        # merely for its length, or publish a metadata template after a role veto.
+        if want_comment and analysis.comment_draft:
+            first = video_quality.prepare_draft(analysis.comment_draft, analysis, ev, item, rule.get('_recent_comment_marks', ()))
+            if not _comment_quality(first, analysis, ev.limit):
+                first = ""
+                if self.ai.available() and not ai_throttle:
+                    try:
+                        retry = await self.ai.generate_comment(
+                            item.title, compact_evidence,
+                            style=cfg["comment_style"]+"不点名、不抄字、不写具体数字，不猜交换物或金额，别把不同片段拼成一件事。挑一次动作造成的意外结果或人物反应来接梗，别列颜色和服装。",
+                            max_len=ev.limit,persona_prompt=pp,knowledge_text=kt)
+                        retry = video_quality.prepare_draft(retry or "", analysis, ev, item, rule.get('_recent_comment_marks', ()))
+                        if _comment_quality(retry,analysis,ev.limit):
+                            first = retry
+                    except Exception as exc:
+                        analysis.notes.append(f"质量门重试失败：{type(exc).__name__}")
+                if not first:
+                    analysis.notes.append("质量门：两次生成均不达标，跳过模板")
+            analysis.comment_draft = first
 
         has_evidence = bool(analysis.premium_vision_text or analysis.vision_text or analysis.subtitle_text or analysis.audio_text or analysis.ai_conclusion_text)
         if want_summary and not analysis.summary and compact_evidence:
@@ -1011,7 +1104,7 @@ class MediaAnalyzer:
                         self.logger(f"评论生成失败，用GPT兜底重试 {item.bvid}", "WARN")
                         gpt_draft = await self.ai.generate_comment(
                             item.title,
-                            (identity_context(analysis.role_identity) + "\n" + analysis.summary) if analysis.summary else compact_evidence,
+                            compact_evidence,
                             style=(str(cfg.get("comment_style") or "自然、真诚")
                                    + "。必须引用证据里的具体细节：画面中可见的角色/场景/动作/文字，或音频/字幕里的具体台词、歌名、数字，至少两处，禁止空泛。"),
                             max_len=_eff_comment_len,
@@ -1020,7 +1113,8 @@ class MediaAnalyzer:
                             # 上游限流/过载时兜底改走订阅通道（premium 正在被限流，重打只会失败/烧钱）
                             use_premium=not ai_throttle,
                         )
-                        if gpt_draft and _comment_quality(gpt_draft, analysis, int(cfg.get("comment_max_length", 120) or 120), min_len_floor=_len_floor):
+                        gpt_draft = video_quality.prepare_draft(gpt_draft or "", analysis, ev, item, rule.get('_recent_comment_marks', ()))
+                        if _comment_quality(gpt_draft,analysis,ev.limit):
                             analysis.comment_draft = gpt_draft
                             analysis.notes.append("GPT兜底重试成功")
                             self.logger(f"GPT兜底评论成功：{item.bvid}，{len(gpt_draft)} 字")
@@ -1031,7 +1125,9 @@ class MediaAnalyzer:
                         self.logger(f"AI生成失败且有证据，跳过模板评论 {item.bvid}", "WARN")
                         analysis.comment_draft = ""
             else:
-                analysis.comment_draft = _fallback_comment_draft(item, analysis, max_len=int(cfg.get("comment_max_length", 120) or 120))
+                analysis.notes.append("无可靠内容，跳过模板")
+        if not want_comment:
+            analysis.comment_draft = ""
         if want_share_reason and not analysis.share_reason:
             if _share_cheap and (analysis.summary or compact_evidence):
                 # 合并生成时已跳过分享理由 → 用便宜档(terra)单独补一份，失败才模板兜底
@@ -1090,7 +1186,8 @@ class MediaAnalyzer:
             pass
         return analysis
 
-    def _build_storyboards(self, bvid: str, image_paths: list[str], cfg: dict[str, Any]) -> list[str]:
+    def _build_storyboards(self, bvid: str, image_paths: list[str], cfg: dict[str, Any],
+                           sources: dict[str, tuple[str, ...]] | None = None) -> list[str]:
         """Build compact contact sheets from extracted keyframes.
 
         A storyboard gives the vision model the time-line with far fewer uploaded
@@ -1129,7 +1226,7 @@ class MediaAnalyzer:
             except Exception:
                 pass
 
-        # Split the time-line, then sample evenly inside every segment.
+        # Spend some of each contact sheet on adjacent frames with visible changes.
         boards: list[str] = []
         total_used = 0
         for si in range(segments):
@@ -1138,7 +1235,7 @@ class MediaAnalyzer:
             chunk = frame_paths[start:end]
             if not chunk:
                 continue
-            picked = [Path(p) for p in _pick_evenly_spaced([str(x) for x in chunk], min(per_segment, len(chunk)))]
+            picked = scene_selection.highlights(chunk,per_segment)
             thumbs = []
             for idx, path in enumerate(picked, 1):
                 try:
@@ -1171,6 +1268,9 @@ class MediaAnalyzer:
             out = board_dir / f"storyboard_{si + 1:03d}.jpg"
             canvas.save(out, format="JPEG", quality=quality, optimize=True)
             boards.append(str(out))
+            if sources is not None:
+                used={name for name,_ in thumbs}
+                sources[str(out)]=tuple(str(p) for p in picked if p.name in used)
             total_used += len(thumbs)
         if boards:
             self.logger(f"故事板生成完成：{bvid}，{len(boards)} 张（覆盖 {total_used} 帧）")
@@ -1203,6 +1303,9 @@ class MediaAnalyzer:
             if image_paths and not existing_images:
                 # 图片证据全丢失时让缓存失效，避免后续多模态/评论质量静默退化。
                 return None
+            if (role_cfg or {}).get("extract_keyframes") and any(scene_selection.is_frame(p) for p in image_paths):
+                if not all(_valid_jpeg(p) for p in image_paths if scene_selection.is_frame(p)):
+                    return None
             if len(existing_images) != len(image_paths):
                 notes.append(f"缓存图片丢失：{len(image_paths) - len(existing_images)} 张")
             cached = MediaAnalysis(
@@ -1223,6 +1326,12 @@ class MediaAnalyzer:
                 image_paths=existing_images,
                 storyboard_paths=existing_storyboards,
                 notes=notes,
+                focus_seconds=payload.get("focus_seconds"),
+                focus_audio=str(payload.get("focus_audio") or ""),
+                focus_vision=str(payload.get("focus_vision") or ""),
+                comment_limit=int(payload.get("comment_limit") or 0),
+                described_frames=payload.get("described_frames"),
+                screen_lines=dict(payload.get("screen_lines") or {}),
             )
             identity = cached.role_identity
             if not identity:
@@ -1294,6 +1403,12 @@ class MediaAnalyzer:
                 "cache_key": cache_key,
                 "analysis": {
                     "bvid": analysis.bvid,
+                    "focus_seconds": analysis.focus_seconds,
+                    "focus_vision": analysis.focus_vision,
+                    "focus_audio": analysis.focus_audio,
+                    "comment_limit": analysis.comment_limit,
+                    "described_frames": analysis.described_frames,
+                    "screen_lines": analysis.screen_lines,
                     "title": analysis.title,
                     "metadata_text": analysis.metadata_text,
                     "subtitle_text": analysis.subtitle_text,
@@ -1359,6 +1474,7 @@ class MediaAnalyzer:
         now = __import__("time").time()
         bvid = str(getattr(item, "bvid", "") or "").strip()
         cid = str(getattr(item, "cid", "") or "").strip()
+        page = _media_page_number(item)
         candidates: list[tuple[int, float, int, Path]] = []
         for root in roots:
             if not root.is_dir():
@@ -1379,6 +1495,11 @@ class MediaAnalyzer:
                     cid_match = bool(cid and cid != "0" and re.search(
                         rf"(?<!\d){re.escape(cid)}(?!\d)", name
                     ))
+                    robot_cid = re.match(rf"Robot_{re.escape(bvid)}_(\d+)(?:\s|$)", name, re.I)
+                    if robot_cid and robot_cid[1] != cid:
+                        continue
+                    if page > 1 and not cid_match:
+                        continue
                     if not (bvid_match or cid_match):
                         continue
                     try:
@@ -1390,7 +1511,7 @@ class MediaAnalyzer:
                         continue
                     if max_age_hours and age > max_age_hours * 3600:
                         continue
-                    candidates.append((2 if bvid_match else 1, st.st_mtime, st.st_size, path.resolve()))
+                    candidates.append((2 if cid_match else 1, st.st_mtime, st.st_size, path.resolve()))
             except OSError:
                 continue
         if not candidates:
@@ -1462,7 +1583,7 @@ class MediaAnalyzer:
         if source_label == "Bilidown":
             from .bilidown_cleanup import OwnedDownloads
             try:
-                deleted = OwnedDownloads(self.cache_dir, cfg).delete_owned(path)
+                deleted = OwnedDownloads(self._download_root, cfg).delete_owned(path)
                 if deleted:
                     analysis.notes.append(f"Bilidown机器人源视频已自动删除：{path.name}")
                     self.logger(f"Bilidown机器人源视频已自动删除：{path}")
@@ -1529,13 +1650,15 @@ class MediaAnalyzer:
     async def _analyze_retry_keyframes(self, item: VideoItem, cfg: dict[str, Any], analysis: MediaAnalysis, retry_frames: list[str], *, character_ref: str) -> None:
         retry_prompt = str(cfg.get("vision_prompt") or "请分析这些 B站视频关键帧，提取画面文字、角色/人物、场景、动作和可见主题。不要编造看不到的内容。")
         retry_prompt += "\n\n注意：上一轮关键帧信息不足，这一轮请重点寻找角色、字幕/画面文字、关键动作和剧情转折；仍然看不到就明确说看不到。"
+        selected = _select_full_span_images(retry_frames, int(cfg.get("max_images", 12) or 12), keep_leading=0)
         retry_vision = await self.ai.describe_images(
-            _select_full_span_images(retry_frames, int(cfg.get("max_images", 12) or 12), keep_leading=0),
+            selected,
             prompt=retry_prompt,
             reference_text=character_ref,
         )
         if retry_vision and (len(retry_vision) > len(analysis.vision_text or "") or not _vision_capture_weak(retry_vision, analysis.metadata_text)):
             analysis.vision_text = retry_vision
+            analysis.described_frames = len(scene_selection.covered(selected,{}))
             analysis.image_paths = [p for p in analysis.image_paths if "/frames/" not in str(p).replace("\\", "/")]
             analysis.image_paths.extend(retry_frames)
             analysis.notes.append(f"关键帧二次捕捉成功：{len(retry_frames)} 帧")
@@ -1623,32 +1746,33 @@ class MediaAnalyzer:
         local_candidates: list[str] = []
         local_frames = frames
         try:
-            tagger = _wd_tagger_singleton()
-            if tagger and tagger.available():
-                min_score = float(cfg.get("wd_min_score", 0.6) or 0.6)
-                # Keep the configured frame budget; a secondary candidate is not another vote.
-                try:
-                    local_frames = _select_full_span_images(
-                        analysis.image_paths, int(cfg.get("character_wd_frames", 8) or 8), keep_leading=1)
-                except Exception:
-                    local_frames = frames
-                for img in (local_frames or frames):
+            with _borrow_wd_tagger() as tagger:
+                if tagger and tagger.available():
+                    min_score = float(cfg.get("wd_min_score", 0.6) or 0.6)
+                    # Keep the configured frame budget; a secondary candidate is not another vote.
                     try:
-                        hits = tagger.predict(img, topk=3)
-                    except Exception as exc:
-                        evidence['local_frames'].append({'image': str(img), 'candidates': [],
-                            'reason': 'prediction_error', 'error': str(exc)[:100]})
-                        continue
-                    candidates = local_frame_candidates(hits, alias_map, min_score)
-                    evidence['local_frames'].append({'image': str(img), 'candidates': candidates,
-                        'reason': 'returned_candidates' if candidates else 'no_candidates'})
-                    for candidate in candidates:
-                        name, reason = candidate['name'], candidate['reason']
-                        if reason in ('counted_primary', 'secondary_candidate') and name not in local_candidates:
-                            local_candidates.append(name)
-                        if reason == 'counted_primary':
-                            local_votes[name] = local_votes.get(name, 0) + 1
-                            detail.append((name, f"本地{candidate['score']:.4f}"))
+                        local_frames = _select_full_span_images(
+                            analysis.image_paths, int(cfg.get("character_wd_frames", 8) or 8), keep_leading=1)
+                    except Exception:
+                        local_frames = frames
+                    for img in (local_frames or frames):
+                        try:
+                            hits = tagger.predict(img, topk=3)
+                        except Exception as exc:
+                            evidence['local_frames'].append({'image': str(img), 'candidates': [],
+                                'reason': 'prediction_error', 'error': str(exc)[:100]})
+                            continue
+                        candidates = local_frame_candidates(hits, alias_map, min_score)
+                        evidence['local_frames'].append({'image': str(img), 'candidates': candidates,
+                            'reason': 'returned_candidates' if candidates else 'no_candidates'})
+                        for candidate in candidates:
+                            name, reason = candidate['name'], candidate['reason']
+                            if reason in ('counted_primary', 'secondary_candidate') and name not in local_candidates:
+                                local_candidates.append(name)
+                            if reason == 'counted_primary':
+                                local_votes[name] = local_votes.get(name, 0) + 1
+                                detail.append((name, f"本地{candidate['score']:.4f}"))
+            del tagger
         except Exception as exc:
             analysis.notes.append(f"本地打标投票跳过：{str(exc)[:60]}")
 
@@ -1798,7 +1922,7 @@ class MediaAnalyzer:
             local_hit = int(local_votes.get(local_top_name, 0))
             extra = conflict or (f"标题/标签点名 {declared_single}，画面 {visual_top_name or '无'}，冲突不确认" if declared_single else "")
             analysis.notes.append(f"角色投票分歧/证据不足 视觉{votes} 本地{local_votes} → 评论避免断言角色名{'（' + extra + '）' if extra else ''}")
-            # 案例 BV1iYYZ6rEpY（2026-09-13）：原来这里只加一句笼统的"多帧结果不一致"，
+            # 案例 某视频（2026-09-13）：原来这里只加一句笼统的"多帧结果不一致"，
             # 而且贴在 700+ 字画面描述的**末尾**；前面"KFC联名主视觉角色：博丽灵梦"这种
             # 自信表述被生成器直接抄进了评论（实际是幽幽子）。
             # 改为：点名冲突候选 + 放在画面证据的**最前面**，让生成器先看到"未确认"。
@@ -1923,7 +2047,9 @@ class MediaAnalyzer:
             data = response.json()
         if not isinstance(data, dict) or not data.get("success", False):
             message = data.get("message") if isinstance(data, dict) else "返回格式错误"
-            raise RuntimeError(f"Bilidown 接口失败：{message}")
+            if isinstance(data, dict) and data.get("success") is False:
+                raise _BilidownRejected(f"Bilidown 接口失败：{message}")
+            raise RuntimeError("Bilidown 接口返回格式错误")
         return data
 
     async def _ensure_bilidown_api(self, cfg: dict[str, Any]) -> bool:
@@ -1944,7 +2070,7 @@ class MediaAnalyzer:
 
         # 多个机器人进程可能同时需要媒体分析。用原子锁确保只启动一个 Bilidown；
         # 其余进程只等待同一个 8098 本地接口上线。
-        lock = self.cache_dir.parent / "_bilidown_start.lock"
+        lock = self._download_root.parent / "_bilidown_start.lock"
         lock.parent.mkdir(parents=True, exist_ok=True)
         have_lock = False
         try:
@@ -2034,7 +2160,9 @@ class MediaAnalyzer:
             result = await self._bilidown_json(
                 cfg, "GET", f"/api/getTaskList?page={page}&pageSize=200", timeout=10
             )
-            batch = list(result.get("data") or [])
+            batch = result.get("data")
+            if not isinstance(batch, list):
+                raise RuntimeError("Bilidown 任务列表格式错误")
             matches = [t for t in batch if str(t.get("bvid") or "") == str(item.bvid)
                        and int(t.get("cid") or 0) == int(item.cid or 0)
                        and str(t.get("downloadType") or "merge") == "merge"]
@@ -2052,28 +2180,41 @@ class MediaAnalyzer:
                                       analysis: MediaAnalysis) -> str:
         """Second source: submit one merged low-resolution job through Bilidown's local API."""
         bcfg = cfg.get("bilidown") or {}
-        if not bcfg.get("enabled", False):
+        if not bcfg.get("enabled", False) or int(item.cid or 0) <= 0:
             return ""
         task_committed = False
+        submit_marker = None
+        key = hashlib.sha256(f"{item.bvid}:{item.cid}".encode()).hexdigest()
+        claims = self._download_root.parent / "_bilidown_submissions" / key
         try:
             if not await self._ensure_bilidown_api(cfg):
+                if any(p.name.isdigit() for p in claims.glob("*")):
+                    raise _BilidownPending("后台暂不可用，已有提交待核对")
                 raise RuntimeError("后台接口没有启动")
 
             # Reuse a queued/running/completed task for the same BV/CID before creating one.
-            tasks = await self._bilidown_tasks_for(item, cfg)
-            matches = [t for t in tasks if str(t.get("bvid") or "") == str(item.bvid)
-                       and int(t.get("cid") or 0) == int(item.cid or 0)
-                       and str(t.get("downloadType") or "merge") == "merge"
-                       and str(t.get("status") or "") in {"waiting", "running", "done"}]
-            task = max(matches, key=lambda t: int(t.get("id") or 0)) if matches else None
+            try:
+                tasks = await self._bilidown_tasks_for(item, cfg)
+            except Exception as exc:
+                _raise_for_media_restriction(exc)
+                raise _BilidownPending("暂时无法核对已有任务，下轮再查") from exc
+            task = max(tasks, key=lambda t: int(t.get("id") or 0), default=None)
+            previous_id = int(task["id"]) if task else 0
+            for claim in claims.glob("*"):
+                if claim.name.isdigit() and int(claim.name) < previous_id:
+                    claim.unlink(missing_ok=True)
+            if (claims / str(previous_id)).exists():
+                raise _BilidownPending("该分P的提交结果待核对，下轮复用")
             if task and str(task.get("status")) == "done":
                 path = self._bilidown_task_path(task)
                 if path.is_file() and path.stat().st_size > 0:
                     from .bilidown_cleanup import OwnedDownloads
-                    OwnedDownloads(self.cache_dir, cfg).completed(task, path)
+                    OwnedDownloads(self._download_root, cfg).completed(task, path)
                     analysis.notes.append("复用Bilidown已完成任务")
                     return str(path.resolve())
                 # Bilidown 会保留完成记录；源文件被清理后要允许重新建立任务。
+                task = None
+            elif task is not None and task.get("status") == "error":
                 task = None
             elif task is not None:
                 task_committed = True
@@ -2104,10 +2245,35 @@ class MediaAnalyzer:
                     "width": streams["width"],
                     "height": streams["height"],
                 }]
-                await self._bilidown_json(cfg, "POST", "/api/createTask", payload=payload, timeout=20)
+                # Claim the transition from this exact queue generation across workers.
+                # A lost response keeps the claim until a newer queue entry can be observed.
+                submit_marker = claims / str(previous_id)
+                with _bilidown_preflight_lock(claims):
+                    if submit_marker.exists():
+                        raise _BilidownPending("该分P的提交结果待核对，下轮复用")
+                    try:
+                        latest = await self._bilidown_tasks_for(item, cfg)
+                    except Exception as exc:
+                        _raise_for_media_restriction(exc)
+                        raise _BilidownPending("暂时无法核对已有任务，下轮再查") from exc
+                    if max((int(t["id"]) for t in latest), default=0) != previous_id:
+                        raise _BilidownPending("已有更新的下载任务，下轮复用")
+                    submit_marker.touch(exist_ok=False)
                 task_committed = True
+                import httpx
+                try:
+                    await self._bilidown_json(cfg, "POST", "/api/createTask", payload=payload, timeout=20)
+                except (_BilidownRejected, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                    task_committed = False
+                    submit_marker.unlink(missing_ok=True)
+                    raise
+                except httpx.HTTPStatusError as exc:
+                    if 400 <= exc.response.status_code < 500 and exc.response.status_code != 408:
+                        task_committed = False
+                        submit_marker.unlink(missing_ok=True)
+                    raise
                 from .bilidown_cleanup import OwnedDownloads
-                OwnedDownloads(self.cache_dir, cfg).submitted(item.bvid, item.cid, title)
+                OwnedDownloads(self._download_root, cfg).submitted(item.bvid, item.cid, title)
                 analysis.notes.append("已提交Bilidown后台下载（不打开网页）")
 
             deadline = __import__("time").monotonic() + max(
@@ -2122,6 +2288,12 @@ class MediaAnalyzer:
                            and str(t.get("downloadType") or "merge") == "merge"]
                 if matches:
                     task = max(matches, key=lambda t: int(t.get("id") or 0))
+                    if submit_marker is not None:
+                        if int(task["id"]) <= previous_id:
+                            await asyncio.sleep(poll)
+                            continue
+                        submit_marker.unlink(missing_ok=True)
+                        submit_marker = None
                     status = str(task.get("status") or "")
                     if status == "error":
                         task_committed = False
@@ -2130,7 +2302,7 @@ class MediaAnalyzer:
                         path = self._bilidown_task_path(task)
                         if path.is_file() and path.stat().st_size > 0:
                             from .bilidown_cleanup import OwnedDownloads
-                            OwnedDownloads(self.cache_dir, cfg).completed(task, path)
+                            OwnedDownloads(self._download_root, cfg).completed(task, path)
                             analysis.notes.append("Bilidown后台下载完成")
                             self.logger(f"Bilidown下载完成：{item.bvid} → {path}")
                             return str(path.resolve())
@@ -2143,6 +2315,8 @@ class MediaAnalyzer:
             analysis.notes.append(str(exc))
             self.logger(f"Bilidown任务待完成 {item.bvid}：{exc}", "INFO")
             raise
+        except _RiskControlBlocked:
+            raise
         except Exception as exc:
             if task_committed:
                 pending = _BilidownPending(
@@ -2151,6 +2325,7 @@ class MediaAnalyzer:
                 analysis.notes.append(str(pending))
                 self.logger(f"Bilidown任务待完成 {item.bvid}：{pending}", "INFO")
                 raise pending from exc
+            _raise_for_media_restriction(exc)
             analysis.notes.append(f"Bilidown下载失败，回退内置下载：{str(exc)[:120]}")
             self.logger(f"Bilidown下载失败 {item.bvid}：{str(exc)[:160]}", "WARN")
             return ""
@@ -2162,7 +2337,12 @@ class MediaAnalyzer:
             return ""
         out_tpl = self.cache_dir / item.bvid / "video.%(ext)s"
         out_tpl.parent.mkdir(parents=True, exist_ok=True)
-        existing = list(out_tpl.parent.glob("video.*"))
+        def finished_files():
+            return [p for p in out_tpl.parent.glob("video.*") if p.is_file()
+                    and p.suffix.lower() in {".mp4", ".mkv", ".webm", ".flv", ".mov"}
+                    and p.stem == "video" and p.stat().st_size > 0]
+
+        existing = finished_files()
         if existing:
             return str(existing[0])
         max_height = int(cfg.get("download_max_height", 480) or 480)
@@ -2179,25 +2359,59 @@ class MediaAnalyzer:
         cmd += ["--retries", "3", "--fragment-retries", "3"]
         ffmpeg_bin = _find_tool("ffmpeg", str(cfg.get("ffmpeg_path") or ""))
         if ffmpeg_bin:
-            cmd += ["--ffmpeg-location", str(Path(ffmpeg_bin).parent)]
-        if video_only:
-            # 只下载低清视频流、不合并音频，下载量大幅减少；b 作最后回退（任意最佳流）
-            cmd += ["-f", f"bv[height<={max_height}]/b[height<={max_height}]/bv/b"]
-        else:
-            cmd += [
-                "-f", f"bestvideo[height<={max_height}]+bestaudio/best[height<={max_height}]/bv[height<={max_height}]/b[height<={max_height}]/best",
-                "--merge-output-format", "mp4",
-            ]
+            cmd += ["--ffmpeg-location", ffmpeg_bin]
+        # yt-dlp ranks actual formats: the closest resolution below target, or the
+        # smallest above it. A split-only video may need merging even above target.
+        cmd += ["-S", f"res:{max_height},+size", "-f", "bv/b" if video_only else "bv+ba/b/bv"]
+        if not video_only:
+            cmd += ["--merge-output-format", "mp4"]
         cmd += ["-o", str(out_tpl), item.url]
         try:
             await _run_command(cmd, timeout=int(cfg.get("download_timeout_seconds", 600) or 600),
                                output_dir=out_tpl.parent, resource_config=cfg)
         except Exception as exc:
+            _raise_for_media_restriction(exc)
             analysis.notes.append(f"视频下载失败：{exc}")
             self.logger(f"视频下载失败 {item.bvid}：{exc}", "WARN")
             return ""
-        existing = list(out_tpl.parent.glob("video.*"))
+        existing = finished_files()
         return str(existing[0]) if existing else ""
+
+    async def _extract_focus(self, video_path, item, cfg, analysis):
+        """Read a bounded local window for an invitation, never a new download."""
+        ffmpeg = _find_tool("ffmpeg",str(cfg.get("ffmpeg_path") or ""))
+        t = cfg.get("focus_seconds")
+        if not ffmpeg or not isinstance(t,int) or t<0 or (item.duration and t>=item.duration):
+            return []
+        analysis.focus_seconds=t
+        analysis.focus_vision=analysis.focus_audio=""
+        folder=self.cache_dir/item.bvid/"focus"
+        folder.mkdir(parents=True,exist_ok=True)
+        frames=[]
+        for sec in sorted({max(0,t-2),t,t+2}):
+            if not cfg.get("extract_keyframes") or (item.duration and sec>=item.duration):continue
+            target=folder/f"at_{sec}.jpg"
+            try:
+                if not _valid_jpeg(target):
+                    cmd=[ffmpeg,"-y","-nostdin",*_FRAME_THREAD_OPTIONS,"-ss",str(sec),"-i",video_path,
+                         "-frames:v","1","-vf","scale='min(1280,iw)':-2",str(target)]
+                    await _run_command(cmd,timeout=30,output_dir=folder,resource_config=cfg)
+                if _valid_jpeg(target):frames.append((sec,str(target)))
+            except Exception as exc:
+                analysis.notes.append(f"定位画面不可用：{type(exc).__name__}")
+        if cfg.get("transcribe_audio"):
+            try:
+                with tempfile.TemporaryDirectory(dir=folder) as td:
+                    wav=str(Path(td)/"snippet.wav")
+                    cmd=[ffmpeg,"-y","-nostdin","-ss",str(max(0,t-3)),"-i",video_path,
+                         "-t","7","-vn","-ac","1","-ar","16000",wav]
+                    await _run_command(cmd,timeout=30,output_dir=folder,resource_config=cfg)
+                    backend = _transcribe_whisper if cfg.get("asr_backend")=="whisper" else _transcribe_faster_whisper
+                    words=await asyncio.to_thread(backend,wav,str(cfg.get("asr_model") or "small"))
+                    analysis.focus_audio=video_quality.corroborated_speech(words,analysis)
+            except Exception as exc:
+                analysis.notes.append(f"定位音频不可用：{type(exc).__name__}")
+        return frames
 
     async def _extract_keyframes(self, video_path: str, item: VideoItem, cfg: dict[str, Any], analysis: MediaAnalysis) -> list[str]:
         ffmpeg_bin = _find_tool("ffmpeg", str(cfg.get("ffmpeg_path") or ""))
@@ -2206,42 +2420,47 @@ class MediaAnalyzer:
             return []
         frame_dir = self.cache_dir / item.bvid / "frames"
         frame_dir.mkdir(parents=True, exist_ok=True)
-        existing = sorted(frame_dir.glob("frame_*.jpg"))
-        if existing:
-            return [str(p) for p in existing]
         max_frames = max(1, int(cfg.get("max_keyframes", 4) or 4))
+        existing = sorted(frame_dir.glob("frame_*.jpg"))
+        if len(existing)>=min(2,max_frames) and all(_valid_jpeg(p) for p in existing):
+            return [str(p) for p in existing]
         mode = str(cfg.get("keyframe_mode") or "random").lower()
         if mode == "random":
             # 随机平均选时间点，每个点只抽一帧，避免全片扫描。
             duration = await asyncio.to_thread(_probe_duration_seconds, ffmpeg_bin, video_path)
-            if duration and duration > 2:
-                count = max(1, min(max_frames, int(duration // 5) or 1))
-                # 均匀分散 + 随机扰动
-                raw = [i * duration / (count + 1) for i in range(1, count + 1)]
-                times = sorted(max(1, min(int(duration) - 1, int(t + random.uniform(-duration / (count + 1) / 2, duration / (count + 1) / 2)))) for t in raw)
+            if duration and duration > 0:
+                count = min(max_frames, max(3, int(duration // 5)))
+                # Keep early and late material in short clips without rounding
+                # two samples down to the same second.
+                step = duration / count
+                times = [round((i + random.uniform(0.25, 0.75)) * step, 3) for i in range(count)]
+                if count>=3:
+                    times[0]=round(min(0.5,step/4),3)
+                    times[-1]=round(max(0,duration-min(0.8,step/4)),3)
                 frames: list[str] = []
                 for i, t in enumerate(times, 1):
                     out = frame_dir / f"frame_{i:03d}.jpg"
-                    cmd = [ffmpeg_bin, "-y", "-ss", str(t), "-i", video_path, "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", str(out)]
+                    cmd = [ffmpeg_bin, "-y", *_FRAME_THREAD_OPTIONS, "-ss", str(t), "-i", video_path, "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", str(out)]
                     try:
                         await _run_command(cmd, timeout=int(cfg.get("ffmpeg_timeout_seconds", 120) or 120),
                                            output_dir=self.cache_dir / item.bvid, resource_config=cfg)
-                        if out.exists():
+                        if _valid_jpeg(out):
                             frames.append(str(out))
                     except Exception as exc:
                         analysis.notes.append(f"关键帧抽取失败 t={t}s：{exc}")
+                        if not frames and i>=3:break
                 return frames
             analysis.notes.append("无法探测视频时长，回退间隔抽帧")
         interval = max(5, int(cfg.get("keyframe_interval_seconds", 45) or 45))
         vf = f"fps=1/{interval},scale='min(1280,iw)':-2"
-        cmd = [ffmpeg_bin, "-y", "-i", video_path, "-vf", vf, "-frames:v", str(max_frames), str(frame_dir / "frame_%03d.jpg")]
+        cmd = [ffmpeg_bin, "-y", *_FRAME_THREAD_OPTIONS, "-i", video_path, "-vf", vf, "-frames:v", str(max_frames), str(frame_dir / "frame_%03d.jpg")]
         try:
             await _run_command(cmd, timeout=int(cfg.get("ffmpeg_timeout_seconds", 180) or 180),
                                output_dir=self.cache_dir / item.bvid, resource_config=cfg)
         except Exception as exc:
             analysis.notes.append(f"关键帧提取失败：{exc}")
             return []
-        return [str(p) for p in sorted(frame_dir.glob("frame_*.jpg"))]
+        return [str(p) for p in sorted(frame_dir.glob("frame_*.jpg")) if _valid_jpeg(p)]
 
     async def _download_sections_and_extract(self, item: VideoItem, cfg: dict[str, Any], analysis: MediaAnalysis) -> list[str]:
         """Fast path: download only tiny segments around random timestamps, then grab one frame each.
@@ -2310,7 +2529,7 @@ class MediaAnalyzer:
                     pass
             cmd = [
                 yt, "--no-playlist", "--proxy", "",
-                "--ffmpeg-location", str(Path(ffmpeg_bin).parent),
+                "--ffmpeg-location", ffmpeg_bin,
                 "--download-sections", f"*{t}-{t + seg_len}",
                 "--force-keyframes-at-cuts",
                 "-f", f"bv[height<={max_height}]/b[height<={max_height}]/bv/b",
@@ -2320,10 +2539,7 @@ class MediaAnalyzer:
             cmd += _yt_cookie_args()
             cmd += ['--max-filesize', str(_media_byte_limit(cfg, 'download_max_bytes', 1024 ** 3))]
             cmd += ["--retries", "3", "--fragment-retries", "3"]
-            # 412/风控分段下载失败常见于短时间密集请求：最多 3 次，带随机退避；
-            # 连续多段被风控拦则快速失败（不再把 60 段 × 3 次重试全部耗完）。
             seg_ok = False
-            risk_streak = 0
             for _attempt in range(3):
                 try:
                     await _run_command(cmd, timeout=int(cfg.get("segment_download_timeout_seconds", 180) or 180),
@@ -2331,24 +2547,18 @@ class MediaAnalyzer:
                     seg_ok = True
                     break
                 except Exception as exc:
+                    try:
+                        _raise_for_media_restriction(exc)
+                    except _RiskControlBlocked:
+                        backoff = max(120, int(cfg.get("risk_backoff_seconds", 300) or 300))
+                        self._risk_blocked_until = _t.time() + backoff
+                        self.logger(f"平台限制分段下载，退避 {backoff // 60} 分钟", "WARN")
+                        raise
                     if _attempt >= 2:
                         analysis.notes.append(f"分段下载失败 t={t}s：{exc}")
-                        if _is_risk_block_error(str(exc)):
-                            risk_streak += 1
-                            if risk_streak >= max(2, int(cfg.get("risk_fail_fast_segments", 2) or 2)):
-                                backoff = max(120, int(cfg.get("risk_backoff_seconds", 300) or 300))
-                                self._risk_blocked_until = _t.time() + backoff
-                                analysis.notes.append("连续多段被B站风控拦截，放弃分段抽帧并进入退避")
-                                self.logger(
-                                    f"连续 {risk_streak} 段被B站风控拦截，退避 {backoff // 60} 分钟，跳过 {item.bvid}",
-                                    "WARN",
-                                )
-                                raise _RiskControlBlocked("risk control: consecutive blocked segments")
-                        else:
-                            risk_streak = 0
                     else:
                         self.logger(f"分段下载重试 t={t}s（{_attempt + 1}/3）：{str(exc)[:120]}", "WARN")
-                    await asyncio.sleep(random.uniform(6, 14))
+                        await asyncio.sleep(random.uniform(6, 14))
             if not seg_ok:
                 continue
             seg_files = list(seg_dir.glob(f"seg_{i}.*"))
@@ -2362,12 +2572,12 @@ class MediaAnalyzer:
                 except Exception:
                     pass
             if per_seg <= 1:
-                ff_cmd = [ffmpeg_bin, "-y", "-i", str(seg_path), "-frames:v", "1",
+                ff_cmd = [ffmpeg_bin, "-y", *_FRAME_THREAD_OPTIONS, "-i", str(seg_path), "-frames:v", "1",
                           "-vf", "scale='min(1280,iw)':-2",
                           str(frame_dir / f"frame_{i:03d}.jpg")]
             else:
                 # 一个片段内按 fps 均匀取 per_seg 帧，文件名加 _01/_02 后缀保持时间顺序。
-                ff_cmd = [ffmpeg_bin, "-y", "-i", str(seg_path),
+                ff_cmd = [ffmpeg_bin, "-y", *_FRAME_THREAD_OPTIONS, "-i", str(seg_path),
                           "-vf", f"fps={per_seg / seg_len:.4f},scale='min(1280,iw)':-2",
                           "-frames:v", str(per_seg),
                           str(frame_dir / f"frame_{i:03d}_%02d.jpg")]
@@ -2438,15 +2648,18 @@ class MediaAnalyzer:
         use_dash = False
         if cfg.get("use_dash_audio", True):
             try:
-                dash_url = await client.get_dash_audio_url(item)
+                dash_url = await client.get_dash_audio_url(
+                    item, page_index=_media_page_number(item) - 1, raise_on_error=True,
+                )
                 if dash_url:
                     target_url = dash_url
                     use_dash = True
             except Exception as exc:
+                _raise_for_media_restriction(exc)
                 self.logger(f"DASH音频直链获取失败 {item.bvid}：{exc}", "WARN")
 
         out_tpl = audio_dir / "audio.%(ext)s"
-        ffmpeg_location = str(Path(ffmpeg_bin).parent)
+        ffmpeg_location = ffmpeg_bin
         cmd = [
             yt, "--no-playlist", "--proxy", "",
             '--max-filesize', str(_media_byte_limit(cfg, 'download_max_bytes', 1024 ** 3)),
@@ -2465,6 +2678,7 @@ class MediaAnalyzer:
             await _run_command(cmd, timeout=int(cfg.get("audio_download_timeout_seconds", 600) or 600),
                                output_dir=audio_dir, resource_config=cfg)
         except Exception as exc:
+            _raise_for_media_restriction(exc)
             # DASH 直链失败 → 回退整站解析（老路径）
             if use_dash:
                 analysis.notes.append(f"DASH音频直链下载失败，回退整站解析：{exc}")
@@ -2485,6 +2699,7 @@ class MediaAnalyzer:
                     await _run_command(cmd, timeout=int(cfg.get("audio_download_timeout_seconds", 600) or 600),
                                        output_dir=audio_dir, resource_config=cfg)
                 except Exception as exc2:
+                    _raise_for_media_restriction(exc2)
                     analysis.notes.append(f"音频下载失败：{exc2}")
                     self.logger(f"音频下载失败 {item.bvid}：{exc2}", "WARN")
                     return ""
@@ -2536,7 +2751,7 @@ class MediaAnalyzer:
             analysis.notes.append("未安装 ffmpeg，跳过音频提取")
             return ""
         wav = self.cache_dir / item.bvid / "audio.wav"
-        if not wav.exists():
+        if not wav.is_file() or wav.stat().st_size<=44:
             cmd = [ffmpeg_bin, "-y", "-i", video_path, "-vn", "-ac", "1", "-ar", "16000", str(wav)]
             try:
                 await _run_command(cmd, timeout=int(cfg.get("ffmpeg_timeout_seconds", 180) or 180),
@@ -2555,13 +2770,57 @@ class MediaAnalyzer:
             return ""
 
 
+def _valid_jpeg(filename):
+    try:
+        with Path(filename).open('rb') as stream:
+            if stream.read(2)!=b'\xff\xd8':return False
+            stream.seek(-2,os.SEEK_END)
+            return stream.read(2)==b'\xff\xd9'
+    except OSError:
+        return False
+
+
+def _focus_selection(frames,second,budget):
+    # The target itself has priority over a neighbour, especially with a single slot.
+    count=max(1,budget-1)
+    return sorted(sorted(frames,key=lambda part:abs(part[0]-second))[:count])
+
+
+@lru_cache(maxsize=12)
+def _ffmpeg_capable(path: str, mtime: int, size: int) -> bool:
+    """Reject damaged or merge-only builds. Recheck when the executable changes."""
+    try:
+        result = subprocess.run([path, "-nostdin", "-hide_banner", "-codecs"],
+                                capture_output=True,timeout=6,**_no_window_kwargs())
+        return (result.returncode == 0 and all(re.search(pattern,result.stdout,re.M)
+                for pattern in (rb'^\s*D\S{5}\s+h264\s',rb'^\s*\SE\S{4}\s+mjpeg\s',
+                                rb'^\s*\SE\S{4}\s+pcm_s16le\s')))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _find_tool(name: str, configured_path: str = "") -> str:
-    if configured_path:
-        p = Path(configured_path)
-        if p.exists():
-            return str(p)
-    found = shutil.which(name)
-    return found or ""
+    def candidates():
+        if configured_path:yield configured_path
+        found=shutil.which(name)
+        if found:yield found
+        if name=="ffmpeg":
+            try:
+                import imageio_ffmpeg
+                yield imageio_ffmpeg.get_ffmpeg_exe()
+            except (ImportError,RuntimeError,OSError):
+                return
+    for candidate in candidates():
+        path=Path(candidate)
+        try:
+            if not path.is_file():continue
+            if name=='ffmpeg':
+                stat=path.stat()
+                if not _ffmpeg_capable(str(path),stat.st_mtime_ns,stat.st_size):continue
+            return str(path)
+        except OSError:
+            continue
+    return ""
 
 
 def _probe_duration_seconds(ffmpeg_bin: str, video_path: str) -> float:
@@ -2571,7 +2830,18 @@ def _probe_duration_seconds(ffmpeg_bin: str, video_path: str) -> float:
     ffprobe = str(Path(ffmpeg_bin).with_name("ffprobe.exe"))
     if not Path(ffprobe).exists():
         ffprobe = str(Path(ffmpeg_bin).with_name("ffprobe"))
-    if not Path(ffprobe).exists():
+    if not Path(ffprobe).is_file():
+        # Bundled FFmpeg distributions may not include ffprobe. Read only the
+        # local input header. With no output requested this exits nonzero.
+        try:
+            result = subprocess.run([ffmpeg_bin, "-nostdin", "-hide_banner", "-i", video_path],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    timeout=12, env=_proxy_safe_env(), **_no_window_kwargs())
+            match = re.search(rb"Duration:\s*(\d+):(\d+):([\d.]+)", result.stderr[:65536])
+            if match:
+                return int(match[1])*3600 + int(match[2])*60 + float(match[3])
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
         return 0.0
     log_dir = Path("data") / "media" / "_subprocess_logs"
     try:
@@ -2609,7 +2879,7 @@ def _proxy_safe_env() -> dict[str, str]:
     env.setdefault("PYTHONIOENCODING", "utf-8")
     # 确保 winget 安装的 ffmpeg 能被 yt-dlp 分段下载时找到。
     for extra in [
-        r"C:/Users/example/AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-9.0-full_build\bin",
+        str(Path.home() / "AppData/Local/Microsoft/WinGet/Links"),
     ]:
         if Path(extra).exists() and extra.lower() not in env.get("PATH", "").lower():
             env["PATH"] = extra + ";" + env.get("PATH", "")
@@ -2633,10 +2903,15 @@ def _probe_remote_duration_seconds(yt: str, url: str) -> float:
                 **_no_window_kwargs(),
             )
         if proc.returncode != 0:
+            with err_path.open("rb") as err:
+                err.seek(max(0, err_path.stat().st_size - 800))
+                _raise_for_media_restriction(RuntimeError(err.read().decode("utf-8", errors="replace")))
             return 0.0
         value = out_path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
         value = [x.strip() for x in value if x.strip()]
         return float(value[0]) if value else 0.0
+    except _RiskControlBlocked:
+        raise
     except Exception:
         return 0.0
     finally:
@@ -2755,12 +3030,6 @@ async def _run_command(cmd: list[str], timeout: int = 300, *,
                 p.unlink(missing_ok=True)
             except Exception:
                 pass
-
-
-# 模块级 Whisper 模型缓存：避免每个视频重新加载模型（数秒~数十秒），
-# 也避免多视频并发时多个完整模型同时驻留内存导致 OOM。
-_WHISPER_CACHE: dict[tuple[str, str], Any] = {}
-_WHISPER_LOAD_LOCK = threading.Lock()
 
 
 _YT_COOKIE_HEADER_CACHE: str | None = None
@@ -2979,26 +3248,20 @@ def _acr_identify_blocking(wav_path: str, cfg: dict, tmp_dir: Path, log=None) ->
 def _transcribe_faster_whisper(wav_path: str, model_name: str) -> str:
     from faster_whisper import WhisperModel
 
-    key = ("faster", model_name)
-    with _WHISPER_LOAD_LOCK:
-        model = _WHISPER_CACHE.get(key)
-        if model is None:
-            # 后台只用少量 CPU 线程，避免并发视频同时加载两份模型。
-            model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=2)
-            _WHISPER_CACHE[key] = model
-    segments, _info = model.transcribe(wav_path, vad_filter=True)
-    return "\n".join(seg.text.strip() for seg in segments if seg.text.strip())
+    def load():
+        return WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=2)
+
+    with _WHISPER_MODELS.borrow(("faster", model_name), load) as model:
+        segments, _info = model.transcribe(wav_path, vad_filter=True)
+        return "\n".join(seg.text.strip() for seg in segments if seg.text.strip())
 
 
 def _transcribe_whisper(wav_path: str, model_name: str) -> str:
     import whisper
 
-    model = _WHISPER_CACHE.get(("openai", model_name))
-    if model is None:
-        model = whisper.load_model(model_name)
-        _WHISPER_CACHE[("openai", model_name)] = model
-    result = model.transcribe(wav_path)
-    return str(result.get("text") or "").strip()
+    with _WHISPER_MODELS.borrow(("openai", model_name), lambda: whisper.load_model(model_name)) as model:
+        result = model.transcribe(wav_path)
+        return str(result.get("text") or "").strip()
 
 
 def _character_verify_high_risk(item: VideoItem, analysis: MediaAnalysis) -> tuple[bool, str]:
@@ -3060,6 +3323,10 @@ def _premium_confirmed_role(text: str, alias_map: dict[str, str]) -> str:
 def _analysis_cache_key(item: VideoItem, cfg: dict[str, Any], text_model: str, vision_model: str,
                         persona_prompt: str = "", knowledge_text: str = "") -> str:
     relevant = {
+        "evidence_version": 6,
+        "screen_ocr": bool(cfg.get("screen_ocr", True)),
+        "focus_seconds": cfg.get("focus_seconds"),
+        "ffmpeg_available": bool(_find_tool("ffmpeg", str(cfg.get("ffmpeg_path") or ""))),
         "bvid": item.bvid,
         "title": item.title,
         "duration": item.duration,
@@ -3165,11 +3432,11 @@ def _compact_evidence(
     role_context = identity_context(getattr(analysis, "role_identity", {}))
     if role_context:
         parts.append(role_context)
-    # 以视觉为主：画面整体理解 + 画面细节排在最前（恋恋"亲眼看"到的内容优先）
-    if analysis.premium_vision_text:
-        parts.append("【画面整体理解】\n" + _smart_excerpt(analysis.premium_vision_text, vision_chars))
-    if analysis.vision_text:
-        parts.append("【画面细节】\n" + _smart_excerpt(analysis.vision_text, vision_chars))
+    for label, source in (('画面细节',analysis.vision_text),('另一组抽样观察',analysis.premium_vision_text)):
+        if source:
+            observed = scene_checks.observations(source, analysis, vision_chars)
+            if observed:
+                parts.append('【'+label+'】\n'+observed)
     if analysis.metadata_text:
         parts.append("【标题/简介】\n" + _smart_excerpt(analysis.metadata_text, metadata_chars))
     if analysis.subtitle_text:
@@ -3178,12 +3445,9 @@ def _compact_evidence(
         parts.append("【音频摘录】\n" + _smart_excerpt(analysis.audio_text, audio_chars))
     if analysis.music_identify_text:
         parts.append("【音乐识别】\n" + _smart_excerpt(analysis.music_identify_text, min(vision_chars, 300)))
-    # B站AI总结作为辅助参考，放最后（不喧宾夺主）
-    if analysis.ai_conclusion_text:
-        parts.append("【B站AI总结·参考】\n" + _smart_excerpt(analysis.ai_conclusion_text, min(vision_chars, 1200)))
     # 证据缺口与看点纪律说明：防止模型把缺失类型当看过、并引导选“真看点”。
     present = []
-    if analysis.premium_vision_text or analysis.vision_text:
+    if any(part.startswith(('【画面细节】','【另一组抽样观察】')) for part in parts):
         present.append("画面帧描述")
     if analysis.subtitle_text:
         present.append("字幕")
@@ -3260,7 +3524,8 @@ def _select_full_span_images(image_paths: list[str], limit: int, *, keep_leading
     frame_paths = [p for p in paths if "/frames/" in p.replace("\\", "/")]
     pool = frame_paths or [p for p in paths if p not in leading] or paths
     picked = list(leading)
-    for p in _pick_evenly_spaced(pool, limit - len(picked)):
+    for p in (scene_selection.highlights(pool,limit-len(picked)) if frame_paths else
+              _pick_evenly_spaced(pool,limit-len(picked))):
         if p not in picked:
             picked.append(p)
     if len(picked) < limit:
@@ -3296,7 +3561,8 @@ def _vision_images_for_model(raw_images: list[str], storyboard_paths: list[str],
         if p not in out:
             out.append(p)
     remain = max(0, cap - len(out))
-    details = _pick_evenly_spaced(raw, min(detail_limit, remain)) if remain and detail_limit else []
+    frames=[p for p in raw if scene_selection.is_frame(p)]
+    details = scene_selection.highlights(frames or raw,min(detail_limit,remain))
     for p in details:
         if p not in out:
             out.append(p)
@@ -3360,106 +3626,18 @@ _TEMPLATE_MARKERS = [
 ]
 
 
-def _pick_degraded_draft(retry_draft: str | None, first_draft: str | None, floor: int) -> str:
-    """质量门两次未达标时的降级选择：取较长的稿子。
-
-    - 两个稿子都太短（< floor）→ 返回空串，表示"确实该放弃"。
-    - 2026-09-11 策略：不再因为"没达到高标准"就整条丢弃。上游分析成本
-      （视觉增强 + 角色识别 + 两次生成）已经花掉，只要稿子还像话就发出去。
-    """
-    best = str(retry_draft or "")
-    old = str(first_draft or "")
-    if len(old) > len(best):
-        best = old
-    best = best.strip()
-    try:
-        need = max(0, int(floor or 0))
-    except (TypeError, ValueError):
-        need = 0
-    return best if best and len(best) >= need else ""
-
-
-def _comment_quality(comment: str, analysis: MediaAnalysis, max_len: int = 220,
-                     min_len_floor: int = 0) -> "_QualityVerdict":
-    """评论质量门：校验长度、具体性（证据相关性）、模板特征。
-
-    标准三条：
-    1. 长度 >= min(60, max_len * 0.5) 字（上限内太短多为敷衍；短评论规则不误杀）
-    2. 至少 2 个证据关键词命中（从视觉/字幕/音频证据里提取实词，评论里出现才算具体）
-    3. 不含模板黑名单短语
-
-    min_len_floor：额外的最低长度要求（用于"兜底档模型生成的评论"——
-    实测兜底档更容易写到 480~500 字，用更严的下限避免拉低整体质量）。
-    """
+def _comment_quality(comment: str, analysis: MediaAnalysis, max_len: int = 220) -> "_QualityVerdict":
     text = str(comment or "").strip()
     if any(m in text for m in _TEMPLATE_MARKERS):
         return _QualityVerdict(False, "含模板空话")
-    # 证据关键词命中数
-    evidence = " ".join([
-        str(analysis.premium_vision_text or ""),
-        str(analysis.vision_text or ""),
-        str(analysis.subtitle_text or ""),
-        str(analysis.audio_text or ""),
-        str(analysis.title or ""),
-    ])
-    if not evidence.strip():
-        min_len = max(20, min(60, int(max_len or 220) * 0.5))
-        if len(text) < min_len:
-            return _QualityVerdict(False, f"太短({len(text)}字)")
-        return _QualityVerdict(True, "无证据场景放宽")
-    # 有较丰富画面/字幕/音频证据时，不能只写短夸夸；宁可少发，也要保住“像真看过”的质量。
-    rich_evidence = len(evidence) >= 700 or bool(analysis.vision_text or analysis.premium_vision_text)
-    cfg_len = int(max_len or 220)
-    if rich_evidence and cfg_len >= 420:
-        # 主动评论配置为 550/650/700 时，正文不能再放行 100 多字的短评。
-        # 取配置上限约 70%，同时给短视频/证据单一视频留一点空间。
-        min_len = max(280, min(480, int(cfg_len * 0.65)))
-    else:
-        min_len = max(20, min(90, int(cfg_len * 0.5)))
-    if min_len_floor:
-        min_len = max(min_len, int(min_len_floor))
-    if len(text) < min_len:
-        return _QualityVerdict(False, f"太短({len(text)}字，要求≥{min_len})")
-    hits = 0
-    need_hits = 3 if rich_evidence else 2
-    # 从证据提取候选关键词（2-6字的中文词/数字/英文词），检查是否出现在评论里
-    for kw in set(re.findall(r"[\u4e00-\u9fff]{2,6}|\d{2,6}|[A-Za-z]{3,12}", evidence)):
-        if len(kw) >= 2 and kw in text:
-            hits += 1
-            if hits >= need_hits:
-                break
-    if hits < need_hits:
-        return _QualityVerdict(False, f"证据细节不足({hits}/{need_hits}处)")
+    if scene_checks.only_appearance(text,analysis):
+        return _QualityVerdict(False, "只罗列外观，漏掉已有的动作变化")
+    if not 24 <= len(text) <= max_len:
+        return _QualityVerdict(False, "篇幅与实际素材不符")
+    required = 1 if len(text) <= 80 else 2 if len(text) < 250 else 3
+    if video_quality.detail_hits(text,analysis) < required:
+        return _QualityVerdict(False, "缺少可以核对的细节")
     return _QualityVerdict(True, "ok")
-
-
-def _fallback_comment_draft(item: VideoItem, analysis: MediaAnalysis, max_len: int = 120) -> str:
-    """Generate a specific non-AI Koishi-style comment from metadata/subtitles.
-
-    This is intentionally extractive and conservative: it only mentions signals found
-    in title/description/subtitles, so it can be used safely when AI is disabled.
-    """
-    hay = f"{item.title}\n{item.desc}\n{analysis.subtitle_text[:3000]}".lower()
-    title_clean = _clean_title(item.title)
-    topic = _classify_topic(hay)
-    details = _extract_details(item, analysis)
-
-    if topic == "intro":
-        text = f"嘛、这个《{title_clean}》把入坑和基础设定讲得挺清楚，{details}恋恋可以慢慢补笔记了～～"
-    elif topic == "anime":
-        text = f"诶～～《{title_clean}》这种东方动画/同人演绎看起来挺完整，{details}氛围比普通剪辑更能留住人呢。"
-    elif topic == "music":
-        text = f"哇哦，《{title_clean}》像是东方音乐/曲目整理向内容，{details}恋恋感觉可以顺着旋律飘一会儿。"
-    elif topic == "koishi":
-        text = f"唔……这个视频直接碰到恋恋相关内容了，{details}无意识的小心思有被抓到一点点～～"
-    elif topic == "mmd":
-        text = f"好啦好啦，《{title_clean}》这种MMD/手书同人味道挺明显，{details}角色气氛有在认真做。"
-    elif topic == "quiz":
-        text = f"诶呀，《{title_clean}》是东方角色问答向内容吧，{details}这种题目很适合拿来偷偷检查记忆呢。"
-    else:
-        text = f"诶呀，《{title_clean}》主题挺明确，{details}恋恋看着看着就想把它记进东方小本本里。"
-
-    return _limit_text(text, max_len)
 
 
 def _fallback_share_reason(item: VideoItem, analysis: MediaAnalysis) -> str:
@@ -3569,6 +3747,10 @@ def _limit_text(text: str, max_len: int) -> str:
     return text[:max_len - 1].rstrip("，。,. ") + "。"
 
 
+class _BilidownRejected(RuntimeError):
+    """The local API explicitly declined the request."""
+
+
 class _BilidownPending(Exception):
     """Bilidown已接管下载；等待下轮复用，避免启动重复下载。"""
 
@@ -3602,4 +3784,6 @@ _RISK_BLOCK_MARKERS = [
 def _is_risk_block_error(exc_text: str) -> bool:
     """判断下载异常是否为 B站 风控/反爬拦截（412、需浏览器验证等）。"""
     low = str(exc_text or "").lower()
-    return any(m in low for m in _RISK_BLOCK_MARKERS)
+    return any(m in low for m in _RISK_BLOCK_MARKERS if not m.isdigit()) or bool(
+        re.search(r"(?<![a-z0-9])(?:403|412)(?![a-z0-9])", low)
+    )

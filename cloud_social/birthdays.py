@@ -7,6 +7,8 @@ import re
 
 from lunar_python import Solar
 
+OPENER='{nickname}，今天是你的生日呀～恋恋带来了一个小故事，讲完还有一张贺卡。愿新的一岁，有好多值得你期待的小事。'
+
 
 def valid_date(month,day,calendar='solar'):
     if calendar=='solar':
@@ -19,6 +21,8 @@ def command(text,store,uid):
     text=text.strip()
     if text in ('取消生日祝福','关闭生日祝福','删除生日','不要生日祝福','拒收生日祝福'):
         store.cancel_birthday(uid)
+        if store.db.execute('SELECT 1 FROM birthdays WHERE uid=? AND enabled=1',(str(uid),)).fetchone():
+            raise RuntimeError('birthday_not_disabled')
         return '已关闭你的生日祝福。若想恢复，可以重新告诉我“我的生日是公历5月6日，请记住”。'
     if text=='查看生日':
         row=store.db.execute('SELECT * FROM birthdays WHERE uid=?',(str(uid),)).fetchone()
@@ -31,6 +35,9 @@ def command(text,store,uid):
     if not valid_date(month,day,calendar):return '这个日期不太对，请确认月份和日期后再告诉我。'
     store.cancel_birthday(uid)
     store.set_birthday(uid,month,day,calendar,'user_confirmed')
+    saved=store.db.execute('SELECT month,day,calendar,enabled FROM birthdays WHERE uid=?',(str(uid),)).fetchone()
+    if not saved or tuple(saved)!=(month,day,calendar,1):
+        raise RuntimeError('birthday_not_saved')
     return f'记好啦，你的生日是{m[1]}{month}月{day}日。会在当天按接收设置送祝福，也可以随时说“取消生日祝福”。'
 
 
@@ -82,12 +89,14 @@ def schedule(service,now):
         if service.store.job(prefix+':opener'):continue
         index=int(hashlib.sha256((uid+year).encode()).hexdigest()[:8],16)%len(stories)
         story=stories[index];name=service.nickname(uid)
-        bodies=[f'{name}，今天是你的生日呀～恋恋带来了一个小故事，讲完还有一张贺卡。愿新的一岁，有好多值得你期待的小事。']+chunks(story['body'])
+        bodies=[OPENER.format(nickname=name)]+chunks(story['body'])
         entries=[];previous=None
         for i,body in enumerate(bodies):
             identity=prefix+(':opener' if i==0 else ':part'+str(i))
+            payload={'parent':previous,'birthday_year':year}
+            if i==0:payload['nickname_template']=OPENER
             entries.append(dict(key=identity,uid=uid,kind='birthday',day=key,body=body,priority=4,
-                payload={'parent':previous,'birthday_year':year},
+                payload=payload,
                 available=now.timestamp(),expires=now.replace(hour=cfg.get('end_hour',22),minute=0,second=0,microsecond=0).timestamp()))
             previous=identity
         if cfg.get('card_enabled',True):

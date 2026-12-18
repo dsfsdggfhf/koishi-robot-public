@@ -38,3 +38,11 @@ class Calendar:
             entry=self.terms[term]
             return entry.get('shared_event_id') or 'term:'+term,entry['msg']
         return None
+
+    def template(self,event_id):
+        for event in self.events:
+            if event['id']==event_id and event['label'] not in ('用户生日','清明'):
+                return self.holidays[event['template_name']]
+        for name,entry in self.terms.items():
+            if (entry.get('shared_event_id') or 'term:'+name)==event_id:return entry['msg']
+        return None

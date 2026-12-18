@@ -71,6 +71,67 @@ class Store:
         with self.db:self.db.execute('INSERT OR REPLACE INTO users VALUES (?,?,?)',
             (str(uid),str(old['name'] if name is None else name),json.dumps(old['flags'],ensure_ascii=False)))
 
+    def sync_greeting_audience(self, mutual, *, now, day, notice):
+        """Commit a complete relation snapshot and first notices together."""
+        if not isinstance(mutual, dict):
+            raise ValueError('invalid_mutual_snapshot')
+        result={'at':now,'mutual_count':len(mutual),'enrolled_count':0,'added_count':0,
+                'removed_count':0,'notices_created':0,'protected_count':0,
+                'eligible_morning_count':0,'eligible_nightly_count':0}
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            existing={row['uid']:{'name':row['name'],'flags':json.loads(row['flags'])}
+                      for row in self.db.execute('SELECT uid,name,flags FROM users')}
+            for uid, old in existing.items():
+                flags=old['flags']
+                if uid not in mutual and flags.get('greeting_member'):
+                    flags['greeting_member']=False
+                    self.db.execute('UPDATE users SET flags=? WHERE uid=?',(json.dumps(flags,ensure_ascii=False),uid))
+                    result['removed_count']+=1
+            for uid, name in mutual.items():
+                old=existing.get(uid,{'name':'','flags':{}})
+                flags=dict(old['flags'])
+                protected=(flags.get('hard_blocked') or flags.get('no_proactive')
+                           or (flags.get('no_morning') and flags.get('no_nightly')))
+                if protected:
+                    result['protected_count']+=1
+                    continue
+                was_member=bool(flags.get('greeting_member'))
+                notice_id=flags.get('greeting_notice_id')
+                previous=self.job(notice_id) if notice_id else None
+                new_enrollment=not was_member
+                retry=bool(flags.get('greeting_notice_retry'))
+                expired=bool(previous and previous['status']=='expired')
+                if new_enrollment or retry or expired:
+                    flags['greeting_member']=True
+                    flags['greeting_notice_required']=True
+                    flags.setdefault('no_events',True)
+                    # Confirmed and ambiguous receipts stay terminal. Definite
+                    # failures get a fresh notice only on re-enrolment or opt-in.
+                    renew=bool(previous and previous['status'] in ('blocked','failed','expired'))
+                    if not notice_id or renew:
+                        generation=int(flags.get('greeting_notice_generation',0))+(1 if notice_id else 0)
+                        notice_id=f'greeting_notice:{uid}'+(f':{generation}' if generation else '')
+                        flags['greeting_notice_id']=notice_id
+                        flags['greeting_notice_generation']=generation
+                        created=self._enqueue(notice_id,uid,'greeting_notice',day,
+                            body=notice,priority=7,available=now,expires=now+7*86400)
+                        result['notices_created']+=int(created)
+                    flags.pop('greeting_notice_retry',None)
+                    result['added_count']+=int(new_enrollment)
+                self.db.execute('INSERT OR REPLACE INTO users VALUES (?,?,?)',
+                    (uid,name or old['name'],json.dumps(flags,ensure_ascii=False)))
+                if flags.get('greeting_member'):
+                    result['enrolled_count']+=1
+                    result['eligible_morning_count']+=int(not flags.get('no_morning'))
+                    result['eligible_nightly_count']+=int(not flags.get('no_nightly'))
+            counts=dict(self.db.execute("SELECT status,COUNT(*) FROM jobs WHERE kind='greeting_notice' GROUP BY status"))
+            result['notices_pending']=sum(counts.get(s,0) for s in ('queued','generating','dispatching'))
+            for status in ('sent','unknown','blocked','failed','expired'):
+                result['notices_'+status]=counts.get(status,0)
+            self.db.execute('INSERT OR REPLACE INTO kv VALUES (?,?)',('audience_sync_status',json.dumps(result)))
+        return result
+
     def enqueue(self,key,uid,kind,day,payload=None,body='',priority=5,available=None,expires=None):
         with self.db:
             return self._enqueue(key,uid,kind,day,payload,body,priority,available,expires)
@@ -82,6 +143,19 @@ class Store:
                 VALUES (?,?,?,?,?,?,?,?,?,?)''',
                 (key,str(uid),kind,day,json.dumps(payload or {},ensure_ascii=False),body,priority,
                  now if available is None else available,now+86400 if expires is None else expires,now)).rowcount)
+
+    def enqueue_turn(self,key,uid,day,payload,body,expires,now):
+        """Link adjacent question and image receipts in one transaction."""
+        with self.db:
+            if not self._enqueue(key,uid,'dm',day,payload=payload,body=body,priority=1,expires=expires):
+                return
+            for child in payload.get('merged_ids',[]):
+                updated=self.db.execute("UPDATE jobs SET status='coalesced' WHERE uid=? AND id=? AND status='queued'",
+                                        (uid,child))
+                if not updated.rowcount:raise RuntimeError('image_turn_changed')
+            if expires<=now:
+                parents=self.db.execute("UPDATE jobs SET status='expired' WHERE id=? RETURNING payload",(key,)).fetchall()
+                _finish_coalesced_jobs(self.db,parents,'expired')
 
     def job(self,key):
         row=self.db.execute('SELECT * FROM jobs WHERE id=?',(key,)).fetchone()
@@ -96,27 +170,49 @@ class Store:
                 parents = self.db.execute('SELECT payload FROM jobs WHERE id=?', (key,)).fetchall()
                 _finish_coalesced_jobs(self.db, parents, values['status'], values.get('sent_at'))
 
-    def next_job(self,now):
+    def next_job(self,now,*,generation_slots=True,generating_uids=()):
         with self.db:
             expired = self.db.execute("""UPDATE jobs SET status='expired' WHERE status='queued' AND expires<=?
                 RETURNING payload""", (now,)).fetchall()
             _finish_coalesced_jobs(self.db, expired, 'expired')
-        # Announcements yield to ordinary jobs, which still get the age bonus.
+        # Bulk notices yield to ordinary jobs, which still get the age bonus.
         last=self.get('queue_last_uid','')
-        row=self.db.execute("""SELECT * FROM jobs WHERE status='queued' AND available<=? AND expires>?
-            ORDER BY CASE WHEN kind='announcement' THEN 1 ELSE 0 END,
+        waiting=''
+        parameters=[now,now]
+        if not generation_slots:
+            waiting=" AND (kind!='dm' OR body!='')"
+        elif generating_uids:
+            waiting=" AND (kind!='dm' OR body!='' OR uid NOT IN ("+','.join('?' for _ in generating_uids)+'))'
+            parameters.extend(generating_uids)
+        # Two interactive turns, then let one older scheduled job through.
+        # A busy chat cannot monopolise the sender, nor can a whole morning batch.
+        streak=self.get('chat_streak',0)
+        parameters.extend((int(streak>=2),now-300,now-300,now-300,last))
+        row=self.db.execute("""SELECT * FROM jobs WHERE status='queued' AND available<=? AND expires>?"""+waiting+"""
+            ORDER BY CASE WHEN kind IN ('announcement','greeting_notice') THEN 1 ELSE 0 END,
+              CASE WHEN ? AND created<=? AND kind NOT IN ('dm','sticker') THEN 0
+                   WHEN kind IN ('dm','sticker') THEN 1 ELSE 2 END,
               CASE WHEN created<=? THEN 0 ELSE 1 END,
               CASE WHEN created<=? THEN created ELSE 0 END,
               CASE WHEN uid=? THEN 1 ELSE 0 END,priority,created,id LIMIT 1""",
-            (now,now,now-300,now-300,last)).fetchone()
-        if row:self.set('queue_last_uid',row['uid'])
+            parameters).fetchone()
+        if row:
+            self.set('queue_last_uid',row['uid'])
+            self.set('chat_streak',min(2,streak+1) if row['kind'] in ('dm','sticker') else 0)
         return dict(row) if row else None
 
     def pending_recipients(self,now,limit=4):
-        return [r[0] for r in self.db.execute("""SELECT uid FROM jobs
-            WHERE status='queued' AND expires>? GROUP BY uid
-            ORDER BY MIN(CASE WHEN kind='announcement' THEN 1 ELSE 0 END),MIN(created),MIN(priority) LIMIT ?""",
-            (now,max(1,int(limit))))]
+        limit=max(1,int(limit))
+        # Match the sender's mix, with no extra platform read budget.
+        groups=[[],[],[]]
+        rows=self.db.execute("""SELECT uid,MIN(CASE WHEN kind IN ('dm','sticker') THEN 0
+            WHEN kind IN ('announcement','greeting_notice') THEN 2 ELSE 1 END) AS bucket
+            FROM jobs WHERE status='queued' AND expires>? AND available<=? GROUP BY uid
+            ORDER BY MIN(created),MIN(priority),uid""",(now,now+120))
+        for uid,bucket in rows:groups[bucket].append(uid)
+        chats,regular,bulk=groups
+        reserved=max(1,(2*limit+2)//3)
+        return (chats[:reserved]+regular+chats[reserved:]+bulk)[:limit]
 
     def coalesce_dm(self,job,now,window=45,max_items=6,max_chars=1600):
         """Keep each inbound key durable while making one draft for a short text turn."""
@@ -210,6 +306,52 @@ class Store:
     def context(self,uid,seq,me):
         rows=list(self.db.execute('SELECT sender,text FROM messages WHERE uid=? AND seq<=? AND text!=\'\' ORDER BY seq DESC LIMIT 12',(str(uid),seq)))
         return [{'role':'assistant' if r['sender']==str(me) else 'user','content':r['text']} for r in reversed(rows)]
+
+    def dm_quality(self,since):
+        """Only aggregate counts and delays, excluding merged child receipts."""
+        row=self.db.execute("""SELECT COUNT(*) AS turns,
+            COUNT(*) FILTER(WHERE status='sent') AS sent,
+            COUNT(*) FILTER(WHERE status='expired') AS expired,
+            COUNT(*) FILTER(WHERE status='expired' AND json_extract(payload,'$.stale_greeting')) AS stale_greetings,
+            COUNT(*) FILTER(WHERE status='sent' AND sent_at-created>300) AS waited_over_5m,
+            COUNT(*) FILTER(WHERE created-json_extract(payload,'$.received')>300) AS late_inbox,
+            COUNT(*) FILTER(WHERE status='sent' AND json_extract(payload,'$.image_url') IS NOT NULL) AS vision_turns
+            FROM jobs WHERE kind='dm' AND created>=? AND json_extract(payload,'$.seq') IS NOT NULL
+            AND id NOT IN (SELECT child.value FROM jobs p,json_each(p.payload,'$.merged_ids') child
+                WHERE p.kind='dm' AND p.created>=?-7200 AND child.type='text')""",(since,since)).fetchone()
+        return dict(row,followups=self.reply_followups(since))
+
+    def reply_followups(self,since):
+        """Aggregate the first inbound after a confirmed turn, never a user profile."""
+        from bili_social_bot.reply_style import followup_signal
+        events=self.db.execute("""
+            WITH events AS (
+              SELECT uid,sent_at AS t,0 AS inbound,
+                     CASE WHEN kind='dm' AND status='sent' AND body!=''
+                          THEN json_extract(payload,'$.reply_kind') END AS category,
+                     length(body) AS size,'' AS content
+              FROM jobs WHERE sent_at>=? AND kind!='sticker'
+                AND id NOT IN (SELECT child.value FROM jobs p,json_each(p.payload,'$.merged_ids') child
+                               WHERE p.kind='dm' AND p.sent_at>=? AND child.type='text')
+              UNION ALL
+              SELECT uid,at,1,NULL,0,text FROM messages WHERE sender=uid AND at>=?
+            )
+            SELECT uid,t,inbound,category,size,content FROM events ORDER BY uid,t,inbound
+        """,(since,since,since))
+        result={}
+        pending=None
+        for event in events:
+            if not event['inbound']:
+                pending=event if event['category'] else None
+                continue
+            if (pending and event['uid']==pending['uid'] and 0<event['t']-pending['t']<=900
+                    and event['content']):
+                bucket='short' if pending['size']<=40 else 'medium' if pending['size']<=120 else 'long'
+                group=pending['category']+'_'+bucket
+                counts=result.setdefault(group,dict(positive=0,negative=0,corrected=0,other=0))
+                counts[followup_signal(event['content'])]+=1
+            pending=None
+        return result
 
     def stats(self):
         return {r[0]:r[1] for r in self.db.execute('SELECT status,COUNT(*) FROM jobs GROUP BY status')}

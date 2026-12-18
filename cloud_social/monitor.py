@@ -9,39 +9,41 @@ import smtplib
 import ssl
 import socket
 import time
-from urllib.parse import urlsplit
 
 from .backups import snapshot,validate_envelope
+from .health import bridge_targets,feature_health
 from .store import Store
 
 LABELS={'heartbeat':'服务心跳超过3分钟未更新','platform':'B站进入平台保护冷却',
     'poll':'私信读取超过10分钟未成功','ai':'配置的文字模型线路暂时都不可用',
     'unknown':'出现投递结果不明的消息（不会自动重发）','disk':'磁盘剩余不足512MB',
     'backup':'加密备份生成失败','offsite':'异机备份超过36小时未确认'}
-LABELS['bridge']='天机电脑桥接未连接（聊天由另一站接替）'
+LABELS['bridge']='配置的模型桥接未连接'
+LABELS['vision']='配置的看图模型线路暂时都不可用'
 LABELS['restore_hold']='恢复实例仍处于发送隔离，需核对最新状态和唯一发送端'
 
 
-def issues(store,private,now):
+def probe_bridges(config,now):
+    observations=[]
+    for host,port in bridge_targets(config):
+        try:
+            with socket.create_connection((host,port),timeout=2):pass
+            connected=True
+        except OSError:connected=False
+        observations.append({'host':host,'port':port,'connected':connected,'checked_at':now})
+    return observations
+
+
+def issues(store,private,now,*,features=None):
     result={};heartbeat=store.get('heartbeat',0);pause=store.get('pause_until',0)
     if now-heartbeat>180:result['heartbeat']=str(int(heartbeat))
     if pause>now:result['platform']=str(int(pause))
     if pause<=now and now-store.get('last_poll_ok',now)>600:result['poll']='stale'
     cfg=json.loads((Path(private)/'config.json').read_text(encoding='utf-8-sig'))
-    providers=cfg.get('providers',[])
-    if cfg.get('emergency_text_provider'):
-        providers=providers+[cfg['emergency_text_provider']]
-    if providers and all(
-        store.get('ai_pause:'+p['id'],0)>now or
-        (p.get('base_url') and store.get('ai_redirect_until:'+p['base_url'].rstrip('/'),0)>now)
-        for p in providers
-    ):result['ai']='unavailable'
-    for provider in cfg.get('providers',[]):
-        url=urlsplit(provider.get('base_url',''))
-        if provider['id']=='tianji' and url.hostname=='127.0.0.1':
-            try:
-                with socket.create_connection(('127.0.0.1',url.port or 80),timeout=2):pass
-            except OSError:result['bridge']='offline'
+    if features is None:features=feature_health(cfg,store.get,now,bridge_observations=probe_bridges(cfg,now))
+    if features['text']['state']=='unavailable':result['ai']='unavailable'
+    if features['vision']['state']=='unavailable':result['vision']='unavailable'
+    if features['bridge']['state']=='offline':result['bridge']='offline'
     count=store.db.execute("SELECT COUNT(*) FROM jobs WHERE status='unknown' AND created>?",(now-86400,)).fetchone()[0]
     if count:result['unknown']=str(count)
     if shutil.disk_usage(private).free<512*1024*1024:result['disk']='low'
@@ -73,7 +75,8 @@ def tick(config_path,now=None):
     cfg=json.loads(path.read_text(encoding='utf-8-sig'));store=Store(private/'state.sqlite3')
     try:
         if not store.get('monitor_started'):store.set('monitor_started',now)
-        errors=issues(store,private,now)
+        features=feature_health(cfg,store.get,now,bridge_observations=probe_bridges(cfg,now))
+        errors=issues(store,private,now,features=features)
         backup=cfg.get('encrypted_backup',{})
         if backup.get('enabled'):
             day=datetime.fromtimestamp(now).strftime('%Y-%m-%d')
@@ -118,7 +121,9 @@ def tick(config_path,now=None):
                   else 'sent' if store.get('alert_sent_at',0) else 'not_yet_sent')
         status={'issues':sorted(errors),'pending_alerts':pending,'smtp_configured':configured,
             'alerts_enabled':enabled,'alert_delivery':delivery,'restore_send_hold':bool(store.get('restore_send_hold',False)),
-            'encrypted_backup_at':store.get('encrypted_backup_at',0),'checked_at':now}
+            'encrypted_backup_at':store.get('encrypted_backup_at',0),'checked_at':now,
+            'dm_quality_24h':store.dm_quality(now-86400),
+            'features':features,'generating_jobs':store.db.execute("SELECT COUNT(*) FROM jobs WHERE status='generating'").fetchone()[0]}
         store.set('monitor_status',status)
         return status
     finally:store.db.close()

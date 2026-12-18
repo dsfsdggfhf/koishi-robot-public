@@ -31,7 +31,7 @@ class AnnouncementTests(unittest.IsolatedAsyncioTestCase):
             return await fn()
 
         self.service.read_api = read
-        self.dynamic_id = '1274268890684194822'
+        self.dynamic_id = '1' * 19
         self.link = 'https://b23.tv/example'
         self.path = self.root/'announcement.json'
         self.manifest = {'dynamic_id': self.dynamic_id, 'link': self.link,

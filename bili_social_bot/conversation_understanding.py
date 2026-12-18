@@ -130,20 +130,22 @@ def build_analysis_reply_context(analysis: object, max_chars: int = 900) -> str:
         return ""
     cap = max(0, min(900, int(max_chars)))
     sources = (
-        ("片段画面描述", "premium_vision_text", 230),
-        ("片段画面补充", "vision_text", 230),
+        ("片段画面描述", "vision_text", 300),
+        ("其他抽样观察", "premium_vision_text", 200),
         ("字幕片段", "subtitle_text", 140),
         ("音频转写片段", "audio_text", 140),
-        ("已生成内容摘要", "summary", 200),
         ("音乐识别结果", "music_identify_text", 100),
     )
     from .role_identity import identity_context, consistent_observation
+    from .scene_checks import observations
     identity = getattr(analysis, "role_identity", {})
     verdict = identity_context(identity, max_chars=220)
     parts = [verdict] if verdict else []
     for label, field, budget in sources:
         try:
             value = consistent_observation(_readable_text(getattr(analysis, field, "")), identity).strip()
+            if value and field in ("vision_text", "premium_vision_text"):
+                value = observations(value,analysis,budget)
         except Exception:
             value = ""
         if value:

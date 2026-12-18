@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .ai import AIClient
-from .bili_client import BiliClient, OutboundDeliveryUnknown, StationPostItem, VideoItem
+from .bili_client import BiliClient, FavoriteFolderLimit, OutboundDeliveryUnknown, StationPostItem, VideoItem
 from .birthdays import (
     birthday_config,
     birthday_month_day,
@@ -30,7 +30,8 @@ from .constants import *
 from .emotes import EmoteSelector
 from .free_model_guard import guard_free_model_output
 from .greeting_delivery import (greeting_pause_remaining, greeting_wait_remaining, is_greeting_risk_error, pause_scheduled_greetings)
-from .media import MediaAnalysis, MediaAnalyzer, _fallback_comment_draft
+from .media import MediaAnalysis, MediaAnalyzer
+from . import video_quality
 from .role_identity import output_role_conflict
 from .metrics import emit_round_metrics
 from .morph import apply_morph, current_morph
@@ -2971,7 +2972,7 @@ class SocialBot:
             # 运行中的功能列表
             features = [
                 "评论视频（2条规则，每60分钟）",
-                "分享推荐（私信推送给管理员/朋友饱饱）",
+                "分享推荐（私信推送给管理员/朋友）",
                 "私信回复", "评论区回复", "@回复", "动态评论回复",
                 "新粉丝自动回关+感谢", "东方Wiki学习", "视频学习",
                 "早晚安问候（07:00/23:00）", "记忆维护",
@@ -3186,7 +3187,7 @@ class SocialBot:
                 self.log(f"跳过已评论视频：{item.bvid} {item.title}")
                 continue
             # 冷却期内不再重复付费分析"上次分析完也没发出去"的视频。
-            # 实测 BV1U9t66iEge 这类被完整分析后丢弃多达 5 次，每次都是全额成本。
+            # 实测 某视频 这类被完整分析后丢弃多达 5 次，每次都是全额成本。
             if self.state.video_comment_skipped_recently(item.bvid, skip_cooldown_hours):
                 self.log(f"跳过冷却期内已放弃的视频：{item.bvid} {item.title}")
                 continue
@@ -3283,9 +3284,12 @@ class SocialBot:
                     self.state.mark_video_comment_skipped(item.bvid, reason=_why or "no_draft")
                 continue
             _cmax = int((rule.get("media_understanding") or {}).get("comment_max_length") or (self.config.data.get("media_understanding") or {}).get("comment_max_length") or 550)
-            _deco_len = max(500, int(_cmax * 1.7))  # 表情装饰上限随长评论放大，避免正文超500后被整体丢弃
+            _deco_len = analysis.comment_limit or max(500,int(_cmax*1.7))
+            plain = text
             text = self._strip_blocked_text_emotes(self.emotes.decorate_comment(text, item, analysis, max_len=_deco_len))
-            text = self._apply_morph(text)
+            text = video_quality.occasional_suffix(text,self.morph_config,self.state.data.get("history",[]))
+            if not text or len(text)>_deco_len:
+                text = self._strip_blocked_text_emotes(plain)
             touhou_check = self.touhou.review_outbound_text(text, item)
             if not touhou_check.ok:
                 self.log(f"东方合规拦截评论：{item.bvid} {touhou_check.reason}", "WARN")
@@ -3299,26 +3303,15 @@ class SocialBot:
                 self.config.forbidden_words,
                 marker=self.config.ai_marker,
                 require_marker=self.config.require_ai_marker,
+                matched_details=video_quality.detail_hits(text,analysis) if analysis.comment_limit else 0,
             )
-            if not ok and not explicit_request and analysis is not None and any(k in reason for k in ["空泛模板痕迹", "正文信息量过低", "缺少具体内容细节"]):
-                self.log(f"评论质量拦截，尝试二次生成：{item.bvid} {reason}", "WARN")
-                retry_text = ""
-                if analysis.comment_draft and analysis.comment_draft != text:
-                    retry_text = analysis.comment_draft
-                if not retry_text:
-                    retry_text = _fallback_comment_draft(item, analysis, max_len=int((rule.get("media_understanding") or {}).get("comment_max_length") or (self.config.data.get("media_understanding") or {}).get("comment_max_length") or 550))
-                retry_text = self._strip_blocked_text_emotes(self.emotes.decorate_comment(retry_text, item, analysis, max_len=_deco_len))
-                retry_text = self._apply_morph(retry_text)
-                touhou_retry = self.touhou.review_outbound_text(retry_text, item)
-                if touhou_retry.ok:
-                    retry_text = touhou_retry.text
-                ok, reason, safe_text = validate_comment(
-                    retry_text,
-                    self.config.forbidden_words,
-                    marker=self.config.ai_marker,
-                    require_marker=self.config.require_ai_marker,
-                )
-            # Check the final text after templates, decoration, morphing and retry.
+            if ok and analysis is not None and analysis.comment_limit:
+                ev = video_quality.evidence(item,analysis,analysis.comment_limit)
+                if not video_quality.supported(safe_text,analysis,ev) or len(safe_text)>ev.limit:
+                    ok,reason=False,"内容超出本次取得的素材或篇幅"
+            if ok and video_quality.repeated(safe_text,self.state.data.get("history",[])):
+                ok,reason=False,"近期已发过相近的评论或相同开头"
+            # Check the actual outbound text after decoration and normalization.
             if ok and output_role_conflict(safe_text, getattr(analysis, "role_identity", {})):
                 ok, reason = False, "角色一致性：评论含未确认的画面身份断言"
             if not ok:
@@ -3365,7 +3358,16 @@ class SocialBot:
                         self.log(f"已评论 {item.bvid}《{item.title}》（附表情包 {pic_path.name}）：{safe_text}", "SUCCESS")
                     else:
                         self.log(f"已评论 {item.bvid}《{item.title}》：{safe_text}", "SUCCESS")
-                    self.state.finish_reserved_video_comment(name, item.bvid, {"action": "comment_sent", "rule": name, "bvid": item.bvid, "text": safe_text, "result": _short_result(result)})
+                    self.state.finish_reserved_video_comment(name, item.bvid, {"action": "comment_sent", "rule": name, "bvid": item.bvid,
+                        "text": safe_text, "result": _short_result(result),
+                        "comment_signature": video_quality.body_signature(safe_text),
+                        "style_marks": video_quality.style_marks(safe_text),
+                        "fumo_suffix": "fumo" in safe_text.casefold() and "fumo" not in plain.casefold(),
+                        "rapid_transition": "紧接着" in safe_text,
+                        "comment_chars": len(safe_text), "comment_limit": analysis.comment_limit,
+                        "video_frames": video_quality.evidence(item,analysis).frames,
+                        "word_evidence": bool(analysis.audio_text or analysis.subtitle_text),
+                        "lyric_opener": safe_text.startswith(("♪","♬","♩","♫"))})
                     await self._like_and_favorite(item, rule, analysis)
                     await self._learn_comment_style(item, rule)
                 self.state.save()
@@ -3728,6 +3730,10 @@ class SocialBot:
             # 现在超时后改用"减帧理解"重试：用更少的关键帧快速拿到可用证据，
             # 拿到就发评论；只有减帧也失败才跳过。
             rule_media_cfg = rule.get("media_understanding") or {}
+            state = getattr(self,"state",None)
+            if state:
+                marks = video_quality.recent_marks(state.data.get("history",[]))
+                rule = dict(rule, _recent_comment_marks=sorted(marks))
             global_media_cfg = self.config.data.get("media_understanding") or {}
             raw_timeout = rule_media_cfg.get(
                 "analysis_total_timeout_seconds",
@@ -3890,28 +3896,19 @@ class SocialBot:
         if any(k in str(n) for n in analysis.notes for k in ("媒体理解超时", "媒体理解失败", "质量优先")):
             return ""
         strategy = str(rule.get("comment_strategy") or "template").lower()
-        is_ai = False
-        if strategy in {"ai", "ai_draft", "media"} and analysis.comment_draft:
-            text = analysis.comment_draft
-            is_ai = True
-        elif strategy == "ai_or_template":
-            if analysis.comment_draft:
-                text = analysis.comment_draft
-                is_ai = True
-            else:
-                if any(k in str(n) for n in analysis.notes for k in ("跳过模板", "两次未达标", "两次生成均不达标", "两次未达质量标准")):
-                    return ""
-                text = random.choice(templates)
-                text = self._format_template(text, item, analysis)
-        else:
-            text = random.choice(templates)
-            text = self._format_template(text, item, analysis)
+        is_ai = strategy in {"ai", "ai_draft", "media", "ai_or_template"}
         if is_ai:
-            from .lyrics import maybe_prepend_lyrics
-            lyrics_cfg = self.config.data.get("koishi_lyrics") or {}
-            if lyrics_cfg.get("apply_to_comments", True):
-                comment_force = bool(lyrics_cfg.get("force_for_comments", True))
-                text = maybe_prepend_lyrics(text, lyrics_cfg, force=comment_force)
+            # Never let the template fallback undo the role or evidence checks.
+            ev=video_quality.evidence(item,analysis,analysis.comment_limit or 500)
+            analysis.comment_limit=ev.limit
+            text=video_quality.clean_draft(analysis.comment_draft,analysis,ev)
+            if not text:return ""
+            # Don't attach unrelated song lyrics to a video. Actual lyrics
+            # mentioned in the draft still go through the transcript checks.
+            state=getattr(self,"state",None)
+            text=video_quality.plain_style(text,item,state.data.get("history",[]) if state else [])
+        else:
+            text=self._format_template(random.choice(templates),item,analysis)
         text = self._postprocess_comment_text(text, is_ai=is_ai)
         text = self._trim_comment_for_budget(text)
         return text
@@ -3959,26 +3956,38 @@ class SocialBot:
             if likes:
                 for folder in love_folders:
                     await self._favorite_with_retry(item, folder)
-                self.log(f"Koishi 喜欢这个视频，已收藏到「恋恋喜欢的视频」：{item.bvid}", "SUCCESS")
             else:
-                self.log(f"Koishi 觉得一般，只进每日夹：{item.bvid}")
+                self.log(f"Koishi 觉得这个视频一般：{item.bvid}")
 
     async def _favorite_with_retry(self, item: VideoItem, folder_name: str) -> None:
-        last_err = None
         for attempt in range(1, 4):
             try:
-                fav_result = await self.client.favorite_video(item, folder_name)
-                self.log(f"已收藏 {item.bvid} 到收藏夹「{folder_name}」：{_short_result(fav_result)}", "SUCCESS")
-                self.state.record_history({"action": "favorite_sent", "bvid": item.bvid, "folder": folder_name, "result": _short_result(fav_result)})
-                last_err = None
-                break
+                receipt = await self.client.favorite_video(item, folder_name)
+            except FavoriteFolderLimit as exc:
+                self.log(f"未收藏 {item.bvid} 到「{folder_name}」：{exc}", "WARN")
+                return
+            except OutboundDeliveryUnknown as exc:
+                self.log(f"收藏结果待确认 {item.bvid}「{folder_name}」：{exc}", "WARN")
+                return
+            except AccountSendBlocked as exc:
+                self.log(f"收藏已暂停 {item.bvid}「{folder_name}」：{exc}", "WARN")
+                return
             except Exception as exc:
-                last_err = exc
+                if attempt == 3:
+                    self.log(f"收藏最终失败 {item.bvid} 到「{folder_name}」：{exc}", "ERROR")
+                    return
                 self.log(f"收藏失败(第{attempt}次) {item.bvid} 到「{folder_name}」：{exc}", "WARN")
-                if attempt < 3:
-                    await asyncio.sleep(3 * attempt)
-        if last_err:
-            self.log(f"收藏最终失败 {item.bvid} 到「{folder_name}」：{last_err}", "ERROR")
+                await asyncio.sleep(3 * attempt)
+                continue
+
+            actual = receipt["folder_name"]
+            if receipt["already_favorited"]:
+                self.log(f"{item.bvid} 已在收藏夹「{actual}」中")
+                return
+            self.state.record_history({"action": "favorite_sent", "bvid": item.bvid, "folder": actual,
+                                       "result": _short_result(receipt)})
+            self.log(f"已收藏 {item.bvid} 到收藏夹「{actual}」", "SUCCESS")
+            return
 
     async def _koishi_likes(self, item: VideoItem, analysis: MediaAnalysis | None = None) -> bool:
         """用 AI 判断 Koishi 是否真的喜欢这个视频（用于「恋恋喜欢的视频」收藏夹）。

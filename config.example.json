@@ -39,7 +39,10 @@
     "free_text_model": "hy3-free",
     "video_text_providers": [],
     "video_evidence_providers": [],
-    "video_evidence_min_chars": 4000
+    "video_evidence_min_chars": 4000,
+    "premium_text_only_trial": {
+      "enabled": false
+    }
   },
   "media_understanding": {
     "enabled": true,
@@ -90,7 +93,24 @@
     "use_segment_download": true,
     "segment_length_seconds": 4,
     "segment_download_timeout_seconds": 180,
-    "audio_download_timeout_seconds": 600
+    "audio_download_timeout_seconds": 600,
+    "jijidown": {
+      "enabled": false
+    },
+    "bilidown": {
+      "enabled": false
+    },
+    "character_recognition": {
+      "enabled": false
+    },
+    "character_sample_matching": {
+      "enabled": false
+    },
+    "correction_learning": {
+      "sample_images": {
+        "enabled": false
+      }
+    }
   },
   "comment_rules": [
     {
@@ -449,6 +469,15 @@
       "max_replies_per_run": 2,
       "reply_max_length": 500,
       "like_incoming_comment": true
+    },
+    "dynamic_comments": {
+      "enabled": false
+    },
+    "comment_images": {
+      "enabled": false
+    },
+    "role_recognition_dm": {
+      "enabled": false
     }
   },
   "morph": {
@@ -581,5 +610,59 @@
     "cache_file": "data/mutual_birthdays.json",
     "state_file": "data/mutual_birthdays_state.json",
     "note": "每天检测互关公开生日；有人明天生日时私信提醒管理员。只使用B站正常公开/登录后接口返回的生日。"
+  },
+  "admin_system": {
+    "enabled": false
+  },
+  "new_fan_greeting": {
+    "enabled": false
+  },
+  "birthday_story_greeting": {
+    "enabled": false
+  },
+  "birthday_card": {
+    "enabled": false
+  },
+  "weekly_report_dynamic": {
+    "enabled": false
+  },
+  "stickers": {
+    "enabled": false
+  },
+  "station_greeting_posts": {
+    "enabled": false
+  },
+  "station_comment_monitor": {
+    "enabled": false
+  },
+  "station_template_pool": {
+    "enabled": false
+  },
+  "station_images": {
+    "enabled": false
+  },
+  "wiki_learning": {
+    "enabled": false
+  },
+  "knowledge_assist": {
+    "enabled": false
+  },
+  "memory_enhance": {
+    "enabled": false
+  },
+  "learn_daily_report": {
+    "enabled": false
+  },
+  "correction_learning": {
+    "enabled": false,
+    "sample_images": {
+      "enabled": false
+    }
+  },
+  "comment_tag_safety": {
+    "enabled": false
+  },
+  "heartbeat": {
+    "enabled": false
   }
 }

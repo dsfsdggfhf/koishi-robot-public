@@ -43,6 +43,36 @@ class DeliveryHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.store.enqueue(key,uid,kind,'d',body=body,**kwargs)
         return self.store.job(key)
 
+    async def test_stop_is_saved_before_confirmation_and_hard_off_is_silent(self):
+        self.enqueue('morning',kind='morning')
+        await self.poll(self.message(1,'以后别给我发消息了'))
+        self.assertTrue(self.store.user('101')['flags']['no_proactive'])
+        self.assertEqual(self.store.job('morning')['status'],'blocked')
+        self.assertTrue(self.store.job('dm:101:1')['body'])
+        await self.poll(self.message(2,'别再联系我了'))
+        self.assertEqual(self.store.job('dm:101:1')['status'],'blocked')
+        self.assertEqual(self.store.job('dm:101:2')['status'],'blocked')
+        with patch('cloud_social.service.session.send_msg',AsyncMock()) as send:
+            await self.svc.send_one()
+            send.assert_not_awaited()
+        self.svc.ai.reply.assert_not_awaited()
+
+    async def test_storage_error_cannot_produce_fake_confirmation(self):
+        self.store.db.execute("CREATE TRIGGER reject_update BEFORE UPDATE ON users BEGIN SELECT RAISE(ABORT,'mock'); END")
+        import sqlite3
+        with self.assertRaises(sqlite3.IntegrityError):
+            await self.poll(self.message(1,'拒收'))
+        self.assertIsNone(self.store.job('dm:101:1'))
+        self.assertFalse(self.store.user('101')['flags'].get('no_proactive'))
+        self.svc.ai.reply.assert_not_awaited()
+
+    async def test_late_greeting_expired_before_generation(self):
+        self.svc.cfg['listen_since']=time.time()-86400
+        await self.poll(self.message(1,'晚安呀',age=28800))
+        self.assertEqual(self.store.job('dm:101:1')['status'],'expired')
+        self.assertEqual(self.store.dm_quality(time.time()-120)['stale_greetings'],1)
+        self.svc.ai.reply.assert_not_awaited()
+
     async def test_restore_and_emergency_hold_stop_every_outbound_kind(self):
         for flag in ('restore_send_hold','emergency_send_hold'):
             with self.subTest(flag=flag):
@@ -176,6 +206,21 @@ class DeliveryHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.store.job('dm:101:2')['body'])
         self.assertTrue(json.loads(self.store.job('dm:101:4')['payload'])['reaction'])
         self.assertTrue(self.store.user('101')['flags']['no_morning'])
+
+    async def test_one_turn_silence_does_not_set_permanent_block(self):
+        await self.poll(self.message(1,'这条不用回了'))
+        self.assertEqual(self.store.job('dm:101:1')['status'],'blocked')
+        self.assertTrue(self.svc.allowed('101','dm'))
+        self.assertTrue(self.svc.allowed('101','morning'))
+
+    async def test_sticker_follows_question_and_is_not_a_separate_prompt(self):
+        await self.poll(self.message(1,'你看懂这一步了吗？',age=2),self.message(2,'[生气]'))
+        with patch('cloud_social.service.session.send_msg',AsyncMock()) as send:
+            await self.svc.send_one()
+            self.svc.ai.reply.assert_awaited_once()
+            self.assertEqual(self.svc.ai.reply.await_args.args[2]['turn_text'],'你看懂这一步了吗？\n[生气]')
+            self.assertTrue(json.loads(self.store.job('dm:101:1')['payload'])['no_sticker'])
+            self.assertLessEqual(send.await_count,1)
 
     async def test_new_message_during_generation_prevents_stale_draft(self):
         await self.poll(self.message(1,'第一个问题'))

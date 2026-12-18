@@ -47,10 +47,13 @@ def error_category(error: Exception | None) -> str:
     return 'network_or_service'
 
 def record_event(path: Path, *, kind: str, provider: str, model: str, success: bool,
-                 error: Exception | None = None, now: float | None = None) -> None:
+                 error: Exception | None = None, now: float | None = None,
+                 purpose: str = '') -> None:
     event = {'time': time.time() if now is None else now, 'kind': kind,
              'provider': urlsplit(provider).hostname or '', 'model': model,
              'status': 'success' if success else 'error', 'error_category': error_category(error)}
+    if purpose:
+        event['purpose'] = purpose
     # One append write per short record; never store a payload or an error body.
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

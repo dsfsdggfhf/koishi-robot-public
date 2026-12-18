@@ -14,18 +14,22 @@ from zoneinfo import ZoneInfo
 
 from bilibili_api import Credential,request_settings,session,user
 from bilibili_api.utils.picture import Picture
-from bili_social_bot.image_intent_helper import asks_about_previous_image, immediate_previous_user_image
+from bili_social_bot.image_intent_helper import asks_about_previous_image, immediate_previous_user_image, immediate_previous_user_text
+from bili_social_bot.reply_style import intent, clock_context, tone
 from bili_social_bot.safety import validate_message
 from .ai import RelayAI
 from .calendar import Calendar
 from .store import Store
-from . import birthdays,preferences
+from . import audience,birthdays,preferences,consent
+from . import features, personal, play, watched
+from .consent import optout_command
+from .conversation import SHORT, auto_notice, expired_greeting
 from .dm_images import image_data_url, message_url
 
 LOG=logging.getLogger('koishi.cloud')
 TZ=ZoneInfo('Asia/Shanghai')
 IMAGE_FALLBACK='这张图我暂时没看清，方便的话可以再发一张，或者告诉我你想问哪里呀～'
-PROACTIVE_KINDS={'morning','nightly','event','birthday','birthday_card','announcement'}
+PROACTIVE_KINDS={'morning','nightly','event','birthday','birthday_card','announcement','greeting_notice','reminder'}
 ANNOUNCEMENT_LINK=re.compile(r'https://b23\.tv/[a-zA-Z0-9]{1,32}')
 
 
@@ -54,24 +58,6 @@ def stamp(day,hour):
     return datetime.combine(day,datetime.min.time(),tzinfo=TZ).timestamp()+hour*3600
 
 
-def optout_command(text):
-    text=re.sub(r'\s+','',text).strip('。！!~～')
-    if text in ('取消拒收','恢复接收','继续接收','接收通知'):return 'all_on'
-    if text in ('拒收','拒收通知','拒收群发','不想收到','不想再收到了','别发了','别再发了','不要再发','不要再发了'):return 'all_off'
-    if any(x in text for x in ('别忘','不要忘','不要关闭','不用停止')):return None
-    negative=re.search(r'拒收|不要|别(?:再)?(?:给我)?发|关闭|取消|不想(?:再)?收|停止|不需要',text)
-    if negative:
-        if '早安' in text and any(s in text for s in ('晚安照常','晚安继续','保留晚安','晚安还要')):return 'morning_off'
-        if '晚安' in text and any(s in text for s in ('早安照常','早安继续','保留早安','早安还要')):return 'night_off'
-        if '早晚安' in text or ('早安' in text and '晚安' in text):return 'greetings_off'
-        if '早安' in text or '早上问候' in text:return 'morning_off'
-        if '晚安' in text or '晚上问候' in text:return 'night_off'
-        if '节气' in text or '节日' in text:return 'events_off'
-        if any(s in text for s in ('私信','联系我','回复我')):return 'hard_off'
-        if any(s in text for s in ('通知','群发','问候')):return 'all_off'
-    return None
-
-
 class Service:
     def __init__(self,config_path):
         self.config_path=Path(config_path).resolve()
@@ -84,6 +70,9 @@ class Service:
         self.store=Store(self.private/'state.sqlite3')
         self.store.import_seed(json.loads((self.private/'seed.json').read_text(encoding='utf-8-sig')))
         self.assets=Path(self.cfg['assets_dir'])
+        self.sticker_library=features.library(self.cfg['stickers_dir'],self.private)
+        self.watched={}
+        watched.refresh(self)
         def pool(name):return json.loads((self.assets/name).read_text(encoding='utf-8-sig'))
         self.pools={'morning':pool('_morning_full_pool.json')['items'],'nightly':pool('_night_final_pool_93.json')['items']}
         self.calendar=Calendar(pool('holiday_manifest.json'),pool('_holiday_pool.json'),pool('_solar_term_pool.json'))
@@ -98,6 +87,7 @@ class Service:
             bili_jct=cookies.get('bili_jct'),dedeuserid=self.me,buvid3=cookies.get('buvid3'),buvid4=cookies.get('buvid4'))
         request_settings.set_wbi_retry_times(1)
         self.api_lock=asyncio.Lock();self.last_read=0
+        self._draft_tasks={}
 
     def log(self,event,**counts):
         # No raw messages, recipients, URLs, API bodies, or credentials in journalctl.
@@ -153,15 +143,20 @@ class Service:
         if flags.get('hard_blocked'):return False
         if kind in PROACTIVE_KINDS and flags.get('no_proactive'):return False
         if kind=='sticker' and flags.get('no_stickers'):return False
+        if kind=='reminder' and not flags.get('greeting_member'):return False
         if kind in ('birthday','birthday_card'):
             if flags.get('no_birthday'):return False
             row=self.store.db.execute('SELECT enabled FROM birthdays WHERE uid=?',(str(uid),)).fetchone()
             if not row or not row[0]:return False
         if kind in ('morning','nightly','event'):
             if not flags.get('greeting_member'):return False
+            if not audience.greeting_ready(self.store,flags):return False
             if kind=='morning' and flags.get('no_morning'):return False
             if kind=='nightly' and flags.get('no_nightly'):return False
             if kind=='event' and flags.get('no_events'):return False
+        if kind=='greeting_notice':
+            if not flags.get('greeting_member'):return False
+            if flags.get('no_morning') and flags.get('no_nightly'):return False
         return True
 
     def inbox_fresh(self,now,uid=None):
@@ -180,8 +175,24 @@ class Service:
         if not current or current['status']!='queued':return False
         if current['expires']<=now:
             self.store.update_job(job['id'],status='expired');return False
+        if job['kind']=='dm':
+            payload=json.loads(current['payload'])
+            if expired_greeting(payload,now,self.store.latest_inbound_seq(job['uid'])):
+                payload['stale_greeting']=True
+                self.store.update_job(job['id'],status='expired',payload=json.dumps(payload,ensure_ascii=False))
+                return False
         if not self.allowed(job['uid'],job['kind']):
             self.store.update_job(job['id'],status='blocked');return False
+        if job['kind'] in PROACTIVE_KINDS:
+            target=personal.due(self.store,job['uid'],job['kind'],datetime.fromtimestamp(now,TZ))
+            if target is None:
+                if job['kind']=='greeting_notice':
+                    until=self.store.get('hours:'+str(job['uid']),{}).get('mute',now)
+                    self.store.update_job(job['id'],available=until,expires=max(current['expires'],until+7*86400))
+                    return False
+                self.store.update_job(job['id'],status='blocked');return False
+            if target>now or current['available']>now:
+                self.store.update_job(job['id'],available=max(target,current['available']));return False
         if (self.send_held(job['kind']) or self.store.get('pause_until',0)>now
                 or not self.inbox_fresh(now,job['uid'])):
             self.store.update_job(job['id'],available=max(current['available'],now+15));return False
@@ -198,17 +209,53 @@ class Service:
             self.store.expire_message_bodies(now-retention*86400)
             self.store.set('last_body_retention_day',day)
 
-    def greeting(self,kind,uid,day):
+    def greeting_template(self,kind,uid,day):
         pool=self.pools[kind]
         # Deterministic daily choice survives crashes without changing the payload.
         ordinal=datetime.fromisoformat(day).toordinal()
         offset=int(hashlib.sha256(str(uid).encode()).hexdigest()[:8],16)
-        template=pool[(ordinal+offset)%len(pool)]['msg']
-        return template.format(nickname=self.nickname(uid))
+        if kind in SHORT and preferences.context(self.store,uid).get('问候篇幅')=='简短':
+            return SHORT[kind][(ordinal+offset)%len(SHORT[kind])]
+        return pool[(ordinal+offset)%len(pool)]['msg']
+
+    def greeting(self,kind,uid,day):
+        return self.greeting_template(kind,uid,day).format(nickname=self.nickname(uid))
 
     def nickname(self,uid):
-        name=self.store.user(uid)['name'] or '朋友'
+        preferred=preferences.context(self.store,uid).get('称呼','')
+        if not 0<len(preferred)<=16 or any(ord(c)<32 for c in preferred):preferred=''
+        name=preferred or self.store.user(uid)['name'] or '朋友'
         return re.sub(r'[\r\n\x00-\x1f]','',name)[:24]
+
+    def refresh_nickname(self,job):
+        """Only re-render canonical queued templates whose existing text matches."""
+        if job['status']!='queued':return job['body']
+        kind,uid,day=job['kind'],job['uid'],job['day']
+        payload=json.loads(job['payload']);template=None
+        if kind in ('morning','nightly') and job['id']==f'{kind}:{day}:{uid}':
+            try:template=payload.get('nickname_template') or self.greeting_template(kind,uid,day)
+            except ValueError:return job['body']
+        elif kind=='event' and job['id']==f'event:{day}:{uid}':
+            template=payload.get('nickname_template') or self.calendar.template(payload.get('event_id'))
+        elif kind=='birthday' and job['id']==f"birthday:{payload.get('birthday_year')}:{uid}:opener":
+            template=payload.get('nickname_template') or birthdays.OPENER
+        if not isinstance(template,str):return job['body']
+        try:
+            pattern=re.escape(template.format(nickname='\x00'))
+            pattern=pattern.replace(re.escape('\x00'),r'(?P<nickname>[^\r\n\x00-\x1f]{0,24})',1)
+            pattern=pattern.replace(re.escape('\x00'),r'(?P=nickname)')
+            if not re.fullmatch(pattern,job['body']):return job['body']
+            if kind in SHORT and getattr(self,'pools',{}).get(kind):
+                default=self.greeting_template(kind,uid,day)
+                # Respect an already queued canonical template across pool edits.
+                if template in SHORT[kind] or default in SHORT[kind]:
+                    template=default
+            body=template.format(nickname=self.nickname(uid))
+        except (KeyError,ValueError,IndexError):return job['body']
+        if body!=job['body']:
+            payload['nickname_template']=template
+            self.store.update_job(job['id'],body=body,payload=json.dumps(payload,ensure_ascii=False))
+        return body
 
     def schedule(self,now=None):
         now=now or datetime.now(TZ)
@@ -223,10 +270,14 @@ class Service:
                 for row in self.store.db.execute('SELECT uid FROM users ORDER BY uid'):
                     uid=row[0]
                     if not self.allowed(uid,kind):continue
-                    body=self.greeting(kind,uid,key)
+                    available=personal.due(self.store,uid,kind,now)
+                    if available is None:continue
+                    template=self.greeting_template(kind,uid,key)
+                    body=template.format(nickname=self.nickname(uid))
                     if not validate_text(body):continue
                     entries.append(dict(key=f'{kind}:{key}:{uid}',uid=uid,kind=kind,day=key,
-                        body=body,priority=8,expires=stamp(day,options['end_hour'])))
+                        body=body,payload={'nickname_template':template},priority=8,
+                        available=max(ts,available),expires=stamp(day,options['end_hour'])))
                 self.store.create_campaign(kind,key,entries)
                 self.log('campaign_created',kind=kind,count=len(entries))
             self.store.finish_campaign(kind,key,ts)
@@ -243,20 +294,34 @@ class Service:
             body=template.format(nickname=self.nickname(uid))
             if not validate_text(body):continue
             entries.append(dict(key=f'event:{key}:{uid}',uid=uid,kind='event',day=key,
-                payload={'event_id':event_id},body=body,priority=9,available=morning['done_at']+180,
+                payload={'event_id':event_id,'nickname_template':template},body=body,priority=9,available=morning['done_at']+180,
                 expires=stamp(day,self.cfg.get('event_end_hour',14))))
         self.store.create_campaign('event',key,entries)
         self.log('event_campaign_created',count=len(entries),delay_seconds=180)
 
     async def poll(self):
+        if self.store.get('pause_until',0)>time.time():return
         sessions=await self.read_api(lambda:session.get_sessions(self.credential,session_type=1))
         rows=list(sessions.get('session_list') or [])
         # Always inspect recent sessions and rotate the rest, including quiet old contacts.
         cursor=int(self.store.get('session_cursor',0))
         tail=rows[4:];rotating=[tail[(cursor+i)%len(tail)] for i in range(min(4,len(tail)))] if tail else []
-        pending=self.store.pending_recipients(time.time())
+        lo,hi=self.cfg.get('send_gap_seconds',[10,20])
+        mean_gap=(max(10,lo)+max(20,hi))/2
+        prefetch=min(12,max(4,int(max(90,self.cfg.get('poll_seconds',90))/mean_gap)+2))
+        pending=self.store.pending_recipients(time.time(),limit=prefetch)
         by_uid={str(row.get('talker_id')):row for row in rows if str(row.get('session_type',1))=='1'}
-        rows=[by_uid.get(uid,{'talker_id':uid}) for uid in pending]+rows[:4]+rotating
+        # Use the four recent slots for actual new incoming sessions first.
+        # Our own greetings otherwise push the most recent question off screen.
+        fresh=[]
+        for uid,row in by_uid.items():
+            last=row.get('last_msg') or {}
+            marker=str(last.get('msg_key') or last.get('msg_seqno') or row.get('session_ts') or '')
+            if (str(last.get('sender_uid'))==uid and marker and self.allowed(uid,'dm')
+                    and marker!=self.store.get('session_mark:'+uid)):
+                fresh.append(row)
+        recent=(fresh+[r for r in rows[:4] if r not in fresh])[:4]
+        rows=recent+[by_uid.get(uid,{'talker_id':uid}) for uid in pending]+rotating
         self.store.set('session_cursor',cursor+4)
         seen=set()
         for row in rows:
@@ -275,6 +340,7 @@ class Service:
                 # Platform/system/withdrawal events are not user conversation turns.
                 if str(message.get('msg_type')) not in {'1','2'}:continue
                 if str(message.get('sender_uid')) not in {uid,self.me}:continue
+                if auto_notice(message) or not self.allowed(uid,'dm'):continue
                 text=self.store.add_message(uid,message)
                 if str(message.get('sender_uid'))!=uid:continue
                 received=float(message.get('timestamp') or 0)
@@ -284,33 +350,50 @@ class Service:
                 identity=str(message.get('msg_key') or message.get('msg_seqno'))
                 key=f'dm:{uid}:{identity}'
                 if self.store.job(key):continue
+                if re.fullmatch(r'(?:这条|这次)?(?:不必|不用|不要|别)回(?:复)?(?:这条|了)?[啦哦哈。！!～~]*',text.strip()):
+                    # One-turn request for silence, distinct from permanent opt-out.
+                    self.store.enqueue(key,uid,'dm',datetime.now(TZ).date().isoformat(),expires=time.time())
+                    self.store.update_job(key,status='blocked')
+                    continue
                 command=optout_command(text) if str(message.get('msg_type'))=='1' else None
                 body=''
                 if command:
-                    if command=='hard_off':
-                        self.store.update_user(uid,hard_blocked=True)
-                        # Respect an explicit request for no further private messages.
+                    body=consent.save(self,uid,command,int(message.get('msg_seqno') or received))
+                    if not body:
                         self.store.enqueue(key,uid,'dm',datetime.now(TZ).date().isoformat())
                         self.store.update_job(key,status='blocked')
                         continue
-                    if command=='all_on':self.store.update_user(uid,no_proactive=False,no_morning=False,no_nightly=False,no_events=False)
-                    elif command=='all_off':self.store.update_user(uid,no_proactive=True)
-                    elif command=='morning_off':self.store.update_user(uid,no_morning=True)
-                    elif command=='night_off':self.store.update_user(uid,no_nightly=True)
-                    elif command=='events_off':self.store.update_user(uid,no_events=True)
-                    elif command=='greetings_off':self.store.update_user(uid,no_morning=True,no_nightly=True)
-                    body='记好啦，这类主动问候就先停下。你来找恋恋聊天时，还是可以正常说话的～' if command!='all_on' else '好呀，已经恢复接收问候啦～之后不想收时，再告诉我就好。'
+                    if command=='all_on':audience.request_notice_retry(self.store,uid)
                 elif str(message.get('msg_type'))=='1':
                     body=preferences.command(text,self.store,uid) or birthdays.command(text,self.store,uid) or ''
+                    if not body and features.handle(self,uid,text,key,int(message.get('msg_seqno') or 0),
+                                                    received,time.time()):
+                        continue
                 managed=bool(body) and not command
                 payload={'seq':int(message.get('msg_seqno') or 0),'incoming':text,'received':received,
-                         'no_sticker':managed or bool(command)}
+                         'consent':command,'no_sticker':managed or bool(command)}
                 if not command and not body:
+                    if new_image_flow and str(message.get('msg_type'))=='2' and not text.strip():
+                        previous=immediate_previous_user_text(messages,message,uid)
+                        if asks_about_previous_image(previous):
+                            preceding=next((r for r in reversed(messages)
+                                if int(r.get('msg_seqno') or 0)<payload['seq'] and str(r.get('sender_uid'))==uid),None)
+                            prior=self.store.job('dm:'+uid+':'+str(preceding.get('msg_key') or preceding.get('msg_seqno'))) if preceding else None
+                            if (prior and prior['status']=='queued' and not prior['attempts'] and not prior['body']
+                                    and not json.loads(prior['payload']).get('image_url')
+                                    and not json.loads(prior['payload']).get('merged_ids')):
+                                text=previous
+                                payload.update(incoming=text)
+                                payload['merged_ids']=[prior['id']]
                     if new_image_flow and asks_about_previous_image(text):
                         image=message if str(message.get('msg_type'))=='2' else immediate_previous_user_image(messages,message,uid)
                         url=message_url(image)
                         if url:
                             payload.update(image_url=url,no_sticker=True)
+                            if image is not message:
+                                prior=self.store.job('dm:'+uid+':'+str(image.get('msg_key') or image.get('msg_seqno')))
+                                if prior and prior['status']=='queued' and json.loads(prior['payload']).get('reaction'):
+                                    payload['merged_ids']=[prior['id']]
                         elif image:
                             body=IMAGE_FALLBACK
                             payload['no_sticker']=True
@@ -321,14 +404,86 @@ class Service:
                         body='我收到啦～这条消息暂时读不了，可以用文字告诉恋恋想聊什么呀。'
                 payload['mergeable']=bool(str(message.get('msg_type'))=='1' and text.strip()
                     and len(text)<=400 and not body and not command and not payload.get('image_url'))
-                self.store.enqueue(key,uid,'dm',datetime.now(TZ).date().isoformat(),
-                    payload=payload,body=body,
-                    priority=1,expires=time.time()+7200)
+                now=time.time()
+                expires=min(now,received)+7200
+                if expired_greeting(payload,now):
+                    expires=now
+                    payload['stale_greeting']=True
+                self.store.enqueue_turn(key,uid,datetime.now(TZ).date().isoformat(),payload,body,expires,now)
             if mark:self.store.set('session_mark:'+uid,mark)
             self.store.set('last_poll_uid:'+uid,time.time())
         self.store.set('last_poll_ok',time.time())
 
-    async def send_one(self):
+    async def _generate_dm(self,job):
+        uid=job['uid'];payload=json.loads(job['payload'])
+        current=self.store.job(job['id'])
+        if not current or current['status']!='generating':return
+        if current['expires']<=time.time():
+            self.store.update_job(job['id'],status='expired');return
+        if not self.allowed(uid,'dm'):
+            self.store.update_job(job['id'],status='blocked');return
+        if self.send_held() or self.store.get('pause_until',0)>time.time() or not self.inbox_fresh(time.time(),uid):
+            self.store.update_job(job['id'],status='queued',available=time.time()+15);return
+        try:
+            history=[m for m in self.store.context(uid,payload['seq'],self.me)
+                     if not features.private_receipt(m)]
+            revision=self.store.get('preference_revision:'+uid,0)
+            inbound_seq=self.store.latest_inbound_seq(uid)
+            flags=dict(self.store.user(uid)['flags'],saved_preferences=preferences.context(self.store,uid))
+            flags['clock_context']=clock_context(payload.get('received'))
+            if payload.get('merged_texts') and not payload.get('image_url'):
+                # Keep message order and boundaries. Classify the full turn, not just a trailing sticker.
+                flags['turn_text']=payload['incoming']
+            history=history or [{'role':'user','content':payload['incoming']}]
+            if payload.get('image_url'):
+                body,provider=IMAGE_FALLBACK,None
+                if self.cfg.get('vision_provider') and not job['attempts']:
+                    # Keep the claim across a cancellation or restart before the paid call.
+                    self.store.update_job(job['id'],attempts=1)
+                    try:
+                        image=await asyncio.wait_for(image_data_url(payload['image_url']),15)
+                        if (self.allowed(uid,'dm') and not self.send_held()
+                                and self.store.get('pause_until',0)<=time.time()):
+                            history[-1]={'role':'user','content':[
+                                {'type':'text','text':payload['incoming'][:400]},
+                                {'type':'image_url','image_url':{'url':image}}]}
+                            body,provider=await self.ai.reply(uid,history,flags,vision=True)
+                    except Exception as exc:
+                        self.log('dm_vision_unavailable',category=type(exc).__name__)
+            else:
+                body,provider=await self.ai.reply(uid,history,flags)
+            current=self.store.job(job['id'])
+            if not current or current['status']!='generating':return
+            if current['expires']<=time.time():
+                self.store.update_job(job['id'],status='expired');return
+            if not self.allowed(uid,'dm'):
+                self.store.update_job(job['id'],status='blocked');return
+            if (self.store.get('preference_revision:'+uid,0)!=revision
+                    or self.store.latest_inbound_seq(uid)>inbound_seq):
+                self.store.update_job(job['id'],status='queued',body='',provider=None);return
+            incoming=payload.get('incoming','')
+            if intent(incoming)!='normal' or tone(incoming) in ('upset','sad','serious'):
+                payload['no_sticker']=True
+            payload['reply_kind']=('vision' if payload.get('image_url') else intent(incoming))
+            payload['draft_inbox_seq']=inbound_seq
+            payload['draft_preference_revision']=revision
+            self.store.update_job(job['id'],body=body,provider=provider,status='queued',payload=json.dumps(payload,ensure_ascii=False))
+        except Exception:
+            current=self.store.job(job['id'])
+            if not current or current['status']!='generating':return
+            attempts=current['attempts']+1
+            self.store.update_job(job['id'],status='failed' if attempts>=3 else 'queued',attempts=attempts,available=time.time()+180)
+            self.log('chat_generation_unavailable',attempt=attempts)
+
+    async def _generate_background(self,job):
+        try:
+            await self._generate_dm(job)
+        except Exception as exc:
+            self.log('draft_worker_error',category=type(exc).__name__)
+        finally:
+            self._draft_tasks.pop(job['uid'],None)
+
+    async def send_one(self,*,background_generation=False):
         now=time.time()
         if self.send_held():return
         if self.store.get('pause_until',0)>now:return
@@ -338,7 +493,10 @@ class Service:
         usage=self.store.get('outbound_day_attempts',{})
         if usage.get('day')==day and int(usage.get('count',0))>=cap:return
         if not self.inbox_fresh(now):return
-        job=self.store.next_job(now)
+        tasks={uid:task for uid,task in getattr(self,'_draft_tasks',{}).items() if not task.done()}
+        self._draft_tasks=tasks
+        job=self.store.next_job(now,generation_slots=not background_generation or len(tasks)<2,
+                                generating_uids=tuple(tasks))
         if not job:return
         uid=job['uid'];kind=job['kind'];payload=json.loads(job['payload'])
         if self.send_held(kind):
@@ -352,8 +510,9 @@ class Service:
                 self.store.update_job(job['id'],status='blocked');return
             if parent['status']!='sent':
                 self.store.update_job(job['id'],available=now+20);return
-        if kind=='announcement' and not self.ready_for_dispatch(job,now):return
         if kind in PROACTIVE_KINDS:
+            # Do not spend a relation read before this recipient's inbox is fresh.
+            if not self.ready_for_dispatch(job,now):return
             try:
                 relation=await self.read_api(lambda:user.User(int(uid),credential=self.credential).get_relation())
                 rel=(relation.get('relation') or {}).get('attribute',0)
@@ -366,50 +525,39 @@ class Service:
         job=self.store.coalesce_dm(job,time.time(),window=float(self.cfg.get('dm_merge_seconds',45)),
             max_items=max(1,int(self.cfg.get('dm_merge_max_messages',6))))
         payload=json.loads(job['payload'])
-        body=job['body']
+        body=self.refresh_nickname(job)
+        chosen=''
+        if kind=='dm' and payload.get('feature') and 'recommend' in payload:
+            permitted,next_at=self.store.claim_user_request(uid,time.time(),
+                limit=self.cfg.get('user_request_limit',10),period=self.cfg.get('user_request_window_seconds',600))
+            if not permitted:
+                self.store.update_job(job['id'],available=next_at);return
+            body,chosen=await watched.choose(self,uid,payload['recommend'])
+            if not self.ready_for_dispatch(job,time.time()):return
+            self.store.update_job(job['id'],body=body)
         if (kind=='dm' and body and job['provider'] and 'draft_inbox_seq' not in payload
                 and self.store.latest_inbound_seq(uid)>payload.get('seq',0)):
             body=''
             self.store.update_job(job['id'],body='',provider=None)
         if kind=='dm' and not body:
+            if uid in tasks:return
             allowed,next_at=self.store.claim_user_request(uid,time.time(),
                 limit=self.cfg.get('user_request_limit',10),period=self.cfg.get('user_request_window_seconds',600))
             if not allowed:
                 self.store.update_job(job['id'],available=next_at);return
             self.store.update_job(job['id'],status='generating')
-            try:
-                history=self.store.context(uid,payload['seq'],self.me)
-                revision=self.store.get('preference_revision:'+uid,0)
-                inbound_seq=self.store.latest_inbound_seq(uid)
-                flags=dict(self.store.user(uid)['flags'],saved_preferences=preferences.context(self.store,uid))
-                history=history or [{'role':'user','content':payload['incoming']}]
-                if payload.get('image_url'):
-                    body,provider=IMAGE_FALLBACK,None
-                    if self.cfg.get('vision_provider') and not job['attempts']:
-                        # Claim once before any paid call so restart or ambiguous timeout never repeats it.
-                        self.store.update_job(job['id'],attempts=1)
-                        try:
-                            image=await asyncio.wait_for(image_data_url(payload['image_url']),15)
-                            if self.allowed(uid,kind) and self.store.get('pause_until',0)<=time.time():
-                                history[-1]={'role':'user','content':[
-                                    {'type':'text','text':payload['incoming'][:400]},
-                                    {'type':'image_url','image_url':{'url':image}}]}
-                                body,provider=await self.ai.reply(uid,history,flags,vision=True)
-                        except Exception as exc:
-                            self.log('dm_vision_unavailable',category=type(exc).__name__)
-                else:
-                    body,provider=await self.ai.reply(uid,history,flags)
-                if (self.store.get('preference_revision:'+uid,0)!=revision
-                        or self.store.latest_inbound_seq(uid)>inbound_seq):
-                    self.store.update_job(job['id'],status='queued',body='',provider=None);return
-                payload['draft_inbox_seq']=inbound_seq
-                payload['draft_preference_revision']=revision
-                self.store.update_job(job['id'],body=body,provider=provider,status='queued',payload=json.dumps(payload,ensure_ascii=False))
-            except Exception:
-                attempts=job['attempts']+1
-                self.store.update_job(job['id'],status='failed' if attempts>=3 else 'queued',attempts=attempts,available=time.time()+180)
-                self.log('chat_generation_unavailable',attempt=attempts);return
-        if kind=='announcement':
+            if background_generation:
+                self._draft_tasks=tasks
+                tasks[uid]=asyncio.create_task(self._generate_background(job))
+                return
+            await self._generate_dm(job)
+            job=self.store.job(job['id'])
+            if not job or job['status']!='queued' or not job['body']:return
+            payload=json.loads(job['payload']);body=job['body']
+        if chosen:
+            if not watched.approved(body,chosen,self.watched,self.cfg.get('forbidden_words',[])) or not validate_text(body):
+                self.store.update_job(job['id'],status='blocked');return
+        elif kind=='announcement':
             if not validate_announcement_text(body,payload.get('approved_link'),self.cfg.get('forbidden_words',[])):
                 self.store.update_job(job['id'],status='blocked');self.log('message_safety_or_length_blocked');return
         elif kind not in ('sticker','birthday_card'):
@@ -421,7 +569,15 @@ class Service:
         if not self.allowed(uid,kind):
             self.store.update_job(job['id'],status='blocked');return
         if not self.ready_for_dispatch(job,time.time()):return
-        picture=None
+        picture=None;card_nickname=None
+        if kind=='dm' and payload.get('sticker_mood') and self.allowed(uid,'sticker'):
+            pictures=getattr(self,'sticker_library',{}).get(payload['sticker_mood'],[])
+            if pictures:
+                path=random.choice(pictures)
+                if path.is_file() and not path.is_symlink():
+                    try:picture=await self.upload_picture(path)
+                    except Exception as exc:
+                        if risk_error(exc):self.pause();return
         if kind=='dm' and payload.get('reaction') and self.allowed(uid,'sticker'):
             pictures=[path for path in Path(self.cfg['stickers_dir']).glob('*')
                       if path.is_file() and path.suffix.lower() in ('.png','.jpg','.jpeg','.webp','.gif')]
@@ -431,8 +587,10 @@ class Service:
                     if risk_error(exc):self.pause();return
         if kind=='birthday_card':
             try:
+                card_nickname=self.nickname(uid)
                 path=await self.prepare_birthday_card(job)
                 if not self.ready_for_dispatch(job,time.time()):return
+                if self.nickname(uid)!=card_nickname:return
                 picture=await self.upload_picture(path)
             except Exception as exc:
                 if risk_error(exc):self.pause()
@@ -451,6 +609,7 @@ class Service:
         if kind=='dm' and picture and not self.allowed(uid,'sticker'):picture=None
         if not self.allowed(uid,kind):
             self.store.update_job(job['id'],status='blocked');return
+        if card_nickname is not None and self.nickname(uid)!=card_nickname:return
         if (payload.get('draft_inbox_seq') is not None
                 and (self.store.latest_inbound_seq(uid)>payload['draft_inbox_seq']
                      or self.store.get('preference_revision:'+uid,0)!=payload.get('draft_preference_revision',0))):
@@ -458,12 +617,20 @@ class Service:
         current=self.store.job(job['id'])
         if not current or current['body']!=body:return
         if not self.ready_for_dispatch(job,time.time()):return
+        reading=play.nightly_story(self.store,job)
+        if reading:
+            ok,_,safe=validate_message(reading[1],self.cfg.get('forbidden_words',[]),marker='',require_marker=False)
+            if ok and validate_text(safe):
+                body=safe
+            else:
+                reading=None
         # The sender loop has one worker. Write the attempt and dispatch state
         # before yielding so crashes or timeouts cannot reset the daily cap.
         day=datetime.now(TZ).date().isoformat()
         usage=self.store.get('outbound_day_attempts',{})
         attempts=int(usage.get('count',0)) if usage.get('day')==day else 0
         if attempts>=cap:return
+        if reading:play.mark_attempt(self.store,job,reading)
         self.store.set('outbound_day_attempts',{'day':day,'count':attempts+1})
         self.store.update_job(job['id'],status='dispatching')
         try:
@@ -482,11 +649,19 @@ class Service:
             self.log('outbound_not_confirmed',category=type(exc).__name__,code=code)
             if isinstance(exc,asyncio.CancelledError):raise
         else:
-            self.store.update_job(job['id'],status='sent',sent_at=time.time())
+            if reading:
+                play.finish_story(self.store,job,reading,time.time())
+            else:
+                self.store.update_job(job['id'],status='sent',sent_at=time.time())
+            if chosen:
+                self.store.set('recommended:'+uid,([chosen]+[bv for bv in self.store.get('recommended:'+uid,[]) if bv!=chosen])[:12])
             self.log('outbound_confirmed',kind=kind)
             if kind=='dm' and payload.get('incoming') and not payload.get('no_sticker'):
                 pictures=list(Path(self.cfg['stickers_dir']).glob('*'))
-                if pictures and (('表情包' in payload['incoming']) or random.random()<self.cfg.get('sticker_probability',0.15)):
+                chance=self.cfg.get('sticker_probability',0.15)
+                if chance>0 and preferences.context(self.store,uid).get('聊天配图')=='多一些':
+                    chance=max(chance,0.35)
+                if pictures and self.allowed(uid,'sticker') and ('表情包' in payload['incoming'] or random.random()<chance):
                     self.store.enqueue(job['id']+':sticker',uid,'sticker',job['day'],
                         payload={'parent':job['id'],'file':str(random.choice(pictures))},priority=3,expires=time.time()+1200)
         finally:
@@ -497,7 +672,9 @@ class Service:
         from bili_social_bot.birthday_card import render_card,DEFAULT_WISHES
         cfg=self.cfg['birthdays'];folder=self.private/'birthday_cards'
         folder.mkdir(exist_ok=True)
-        out=folder/(job['day']+'_'+job['uid']+'.jpg')
+        nickname=self.nickname(job['uid'])
+        name_key=hashlib.sha256(nickname.encode('utf-8')).hexdigest()[:12]
+        out=folder/(job['day']+'_'+job['uid']+'_'+name_key+'.jpg')
         if out.exists():return out
         avatar=None
         try:
@@ -516,7 +693,7 @@ class Service:
         except Exception as exc:
             if risk_error(exc):raise
         index=int(hashlib.sha256((job['uid']+job['day']).encode()).hexdigest()[:8],16)
-        await asyncio.to_thread(render_card,nickname=self.nickname(job['uid']),wish=DEFAULT_WISHES[index%len(DEFAULT_WISHES)],
+        await asyncio.to_thread(render_card,nickname=nickname,wish=DEFAULT_WISHES[index%len(DEFAULT_WISHES)],
             variant='abcde'[index%5],avatar_path=avatar,datestr=job['day'],art=cfg['art_file'],sticker=cfg['art_file'],out=out)
         return out
 
@@ -532,6 +709,7 @@ class Service:
         self.log('service_started',recipients=self.store.db.execute('SELECT COUNT(*) FROM users').fetchone()[0])
         async def schedule_loop():
             while True:
+                watched.refresh(self)
                 self.schedule()
                 self.maintain_private_data()
                 self.store.set('heartbeat',time.time())
@@ -546,7 +724,16 @@ class Service:
                 await asyncio.sleep(max(90,self.cfg.get('poll_seconds',90)))
         async def send_loop():
             while True:
-                try:await self.send_one()
+                try:await self.send_one(background_generation=True)
                 except Exception as exc:self.log('worker_error',category=type(exc).__name__)
                 await asyncio.sleep(2)
-        await asyncio.gather(schedule_loop(),poll_loop(),send_loop())
+        async def audience_loop():
+            while True:
+                await audience.sync(self)
+                await asyncio.sleep(30)
+        try:
+            await asyncio.gather(schedule_loop(),poll_loop(),send_loop(),audience_loop())
+        finally:
+            tasks=list(self._draft_tasks.values())
+            for task in tasks:task.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)

@@ -14,6 +14,8 @@ import time
 
 import httpx
 
+MAX_REQUEST_BYTES=1024*1024
+
 
 def serve(config_path):
     path=Path(config_path).resolve()
@@ -26,7 +28,7 @@ def serve(config_path):
             if not hmac.compare_digest(supplied,'Bearer '+config['bridge_token']):self.send_error(401);return
             try:
                 size=int(self.headers.get('Content-Length','0'))
-                if not 0<size<=256000:raise ValueError('payload_size')
+                if not 0<size<=MAX_REQUEST_BYTES:raise ValueError('payload_size')
                 payload=json.loads(self.rfile.read(size))
                 if payload.get('model') not in ('gpt-6.1-sol','gpt-5.6-sol'):raise ValueError('model')
                 if not 1<=int(payload.get('max_tokens',0))<=1800:raise ValueError('max_tokens')

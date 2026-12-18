@@ -40,6 +40,11 @@ for _art in (
     STATIC[f"/koishi-{_art}.png"] = (f"koishi-{_art}.png", "image/png")
 
 
+for _url, (_filename, _mime) in list(STATIC.items()):
+    if _mime == "image/png" and not (APP / _filename).is_file():
+        STATIC[_url] = STATIC["/icon.svg"]
+
+
 class Auth:
     def __init__(self, app: Path = APP, *, allow_create: bool = True):
         self.app = Path(app)

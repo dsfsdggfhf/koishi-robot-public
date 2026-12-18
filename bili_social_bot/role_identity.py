@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import math
+from functools import lru_cache
 from typing import Callable
 
 from .role_names import canonical_role, role_alias_groups, role_alias_map
@@ -150,6 +151,17 @@ def _non_assertive_mention(before: str, after: str, clause: str) -> bool:
     return bool(not depicted and re.search(r'设定|原作|能力|初登场|官方资料|游戏剧情', clause))
 
 
+@lru_cache(maxsize=2048)
+def _alias_pattern(alias: str):
+    # A normal full roster already exceeds the stdlib regex cache. Keep only
+    # compiled dictionary entries, never a user's message or a video caption.
+    from .textnorm import normalize_traditional
+    pattern = re.escape(normalize_traditional(alias))
+    if alias.isascii():
+        pattern = r'(?<![A-Za-z0-9_])' + pattern + r'(?![A-Za-z0-9_])'
+    return re.compile(pattern, re.I)
+
+
 def output_role_conflict(text: str, identity: object) -> bool:
     if not isinstance(identity, dict):
         return False
@@ -160,17 +172,17 @@ def output_role_conflict(text: str, identity: object) -> bool:
     if not groups:
         return any(_contains(str(text or ''), a) for a in blocked)
     from .textnorm import normalize_traditional
-    for clause in re.split(r'[，,。！!；;\n]', normalize_traditional(str(text or ''))):
+    normalized = normalize_traditional(str(text or ''))
+    candidates = [(name, alias, regex) for name, aliases in groups.items()
+                  for alias in aliases if len(alias) >= 2
+                  and (regex := _alias_pattern(alias)).search(normalized)]
+    if not candidates:
+        return False
+    for clause in re.split(r'[，,。！!；;\n]', normalized):
         mentions = []
-        for name, aliases in groups.items():
-            for alias in aliases:
-                if len(alias) < 2:
-                    continue
-                pattern = re.escape(normalize_traditional(alias))
-                if alias.isascii():
-                    pattern = r'(?<![A-Za-z0-9_])' + pattern + r'(?![A-Za-z0-9_])'
-                for match in re.finditer(pattern, clause, re.I):
-                    mentions.append((match.start(), match.end(), name, alias))
+        for name, alias, regex in candidates:
+            for match in regex.finditer(clause):
+                mentions.append((match.start(), match.end(), name, alias))
         handled_spans = []
         # Longest known name wins even across characters: 露娜萨 must not be
         # interpreted as another character's shorter alias 露娜.

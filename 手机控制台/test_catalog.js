@@ -5,7 +5,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const app = __dirname;
-const config = JSON.parse(fs.readFileSync(path.join(app, "..", "config.json"), "utf8"));
+const config = JSON.parse(fs.readFileSync(path.join(app, "..", "config.example.json"), "utf8"));
 const context = {window:{}};
 vm.runInNewContext(fs.readFileSync(path.join(app, "catalog.js"), "utf8"), context);
 const groups = context.window.KOISHI_CATALOG;
@@ -31,9 +31,19 @@ for (const group of groups) assert.ok(script.includes(`"${group.page}"`), `脚�
 const pageImages = [...script.matchAll(/art:"(\/koishi-[^\"]+\.png)"/g)].map(match => match[1]);
 assert.equal(pageImages.length, 16, "应有 16 个一级页面立绘");
 assert.equal(new Set(pageImages).size, 16, "一级页面立绘不能重复");
+
+const routes = JSON.parse(require("node:child_process").execFileSync(
+  process.env.PYTHON || "python", ["-B", "-c",
+    "import json,server;print(json.dumps(server.STATIC))"], {cwd: app, encoding: "utf8"}));
+function checkArt(route) {
+  assert.ok(routes[route], "缺少图片路由 " + route);
+  const [file, mime] = routes[route];
+  assert.ok(file === route.slice(1) || (file === "icon.svg" && mime === "image/svg+xml"));
+  assert.ok(fs.existsSync(path.join(app, file)), "缺少图片或通用图标 " + file);
+}
 for (const image of pageImages) {
-  assert.ok(fs.existsSync(path.join(app, image.slice(1))), `缺少页面立绘：${image}`);
+  checkArt(image);
 }
 const gallery = fs.readFileSync(path.join(app, "gallery.html"), "utf8");
-for (const match of gallery.matchAll(/src="(koishi-[^\"]+\.png)"/g)) assert.ok(fs.existsSync(path.join(app, match[1])), `画廊图片不存在：${match[1]}`);
-console.log(`通过：16 个页面、${groups.length} 个说明分组、${switches.length} 个真实开关和立绘文件。`);
+for (const match of gallery.matchAll(/src="(koishi-[^\"]+\.png)"/g)) checkArt("/" + match[1]);
+console.log(`通过：16 个页面、${groups.length} 个说明分组、${switches.length} 个示例开关和图片路由。`);

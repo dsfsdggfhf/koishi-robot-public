@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -161,7 +162,7 @@ def _process_identity(pid: int) -> tuple[str, float | None, int | None]:
 def _expected_process(command: str, mode: str) -> bool:
     command = command.replace("/", "\\").lower()
     if mode == "supervisor":
-        return bool(re.search(r"supervisor\.py[\"']?\s+run(?:\s|$)", command))
+        return bool(re.search(r"supervisor\.py[\"']?\s+(?:run|resume)(?:\s|$)", command))
     return bool(re.search(r"main\.py[\"']?\s+" + re.escape(mode) + r"(?:\s|$)", command))
 
 
@@ -178,6 +179,9 @@ class ControlCore:
         self.pending_restart = False
         self.last_operation = ""
         self._metrics_cache: tuple[float, dict[str, Any]] = (0.0, {})
+        self._metrics_inventory_key = None
+        self._media_inventory_cache = None
+        self._inventory_refresh_after = 0.0
 
     def config(self) -> dict[str, Any]:
         return _read_json(self.config_path)
@@ -269,18 +273,53 @@ class ControlCore:
             result[mode] = {"running": live, "pid": pid if live else None}
         return result
 
+    def _inventory_key(self, config: dict[str, Any]) -> tuple:
+        media = Path((config.get("media_understanding") or {}).get("cache_dir") or "data/media")
+        if not media.is_absolute():
+            media = self.root / media
+        try:
+            media = media.resolve()
+        except (OSError, RuntimeError):
+            media = media.absolute()
+        try:
+            st = media.stat()
+            identity = (st.st_dev, st.st_ino, st.st_mtime_ns)
+        except OSError as exc:
+            identity = (type(exc).__name__,)
+        fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode('utf-8')).digest()
+        return str(media), identity, fingerprint
+
     def _metrics(self) -> dict[str, Any]:
         with self.metrics_lock:
+            config = self.config()
+            inventory_key = self._inventory_key(config) if self.snapshot_fn is None else None
+            now = time.monotonic()
             timestamp, cached = self._metrics_cache
-            if time.monotonic() - timestamp < 120:
+            if (cached and now - timestamp < 120 and inventory_key == self._metrics_inventory_key
+                    and (self.snapshot_fn is not None or now < self._inventory_refresh_after)):
                 return cached
             if self.snapshot_fn is None:
                 sys.path.insert(0, str(self.root))
                 from bili_social_bot.operations import status_snapshot, operational_alerts
-                data = status_snapshot(self.config())
+                previous = self._media_inventory_cache
+                media_summary = None
+                if previous and previous[0] == inventory_key and now - previous[1] < 600:
+                    media_summary = dict(previous[2], cached=True, cache_age_seconds=max(0, int(now - previous[1])))
+                data = status_snapshot(config, media_summary=media_summary)
+                if media_summary is None:
+                    summary = data["stale_audio"]
+                    self._inventory_refresh_after = now + (600 if summary.get("complete") else 120)
+                    if summary.get("complete"):
+                        self._media_inventory_cache = (inventory_key, now, dict(summary))
+                    elif previous and previous[0] == inventory_key:
+                        data["stale_audio"] = dict(previous[2], cached=True,
+                            cache_age_seconds=max(0, int(now - previous[1])),
+                            refresh_error=summary.get("refresh_error") or "媒体目录盘点未完成",
+                            errors=summary.get("errors", 1))
                 data["alerts"] = operational_alerts(data)
             else:
-                data = self.snapshot_fn(self.config())
+                data = self.snapshot_fn(config)
+            self._metrics_inventory_key = inventory_key
             self._metrics_cache = (time.monotonic(), data)
             return data
 
@@ -363,11 +402,10 @@ class ControlCore:
         running_children = [mode for mode in PROCESS_MODES[1:] if self._validated_pid(mode)]
         if running_children:
             raise RuntimeError(f"仍有子进程运行（{', '.join(running_children)}），请先停止，避免重复启动")
-        (self.root / ".supervisor_stop").unlink(missing_ok=True)
         (self.root / "logs").mkdir(exist_ok=True)
         with (self.root / "logs" / "mobile_control_launch.log").open("ab") as log:
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            subprocess.Popen([sys.executable, "-u", str(self.root / "supervisor.py"), "run"],
+            subprocess.Popen([sys.executable, "-u", str(self.root / "supervisor.py"), "resume"],
                              cwd=self.root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                              creationflags=flags, close_fds=True)
         self.pending_restart = False

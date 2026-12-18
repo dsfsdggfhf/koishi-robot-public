@@ -16,7 +16,10 @@ from .bili_client import OutboundDeliveryUnknown, VideoItem
 from .comment_reply_support import resolve_comment_position
 from .conversation_understanding import comment_incoming_text, build_comment_source_context, build_analysis_reply_context
 from .media import MediaAnalysis, _BilidownPending
+from .video_quality import focus_seconds, question_context
+from . import video_dialogue as dialogue
 from .state import BotState
+from .role_identity import output_role_conflict
 from .utils import extract_bvid, now_iso, resolve_path, save_json_atomic
 
 
@@ -134,17 +137,50 @@ def publisher_for(chat):
     return publisher
 
 
-def has_pending_invitation(chat, item):
+def _job_snapshot(chat):
+    # The queue contains full analyses. Reuse a read-only snapshot until an
+    # atomic writer changes the file, including across worker processes.
     path = resolve_path(Path(chat.config.state_file).with_name('at_video_tasks.json'))
     if not path.exists():
-        return False
+        return {}
+    stat = path.stat()
+    version = (path, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    cached = getattr(chat, '_video_snapshot', None)
+    if not cached or cached[0] != version:
+        # Avoid keeping API responses, images, raw notifications and rules in RAM.
+        jobs = {}
+        for key, row in AtVideoQueue(chat.config)._load()['jobs'].items():
+            if row.get('status') not in ('working', 'pending', 'done'):
+                continue
+            kept = {k:row[k] for k in ('id','uid','aid','root','parent','bvid','status','phase',
+                    'created_at','incoming','reply_excerpt') if k in row}
+            if row.get('phase') in ('reply_sent','root_sending'):
+                kept['video'] = {k:v for k,v in (row.get('video') or {}).items()
+                                 if k in ('title','aid','bvid','duration','desc')}
+                kept['analysis'] = {k:v for k,v in (row.get('analysis') or {}).items()
+                                    if k not in ('notes','comment_draft','storyboard_paths','share_reason')}
+            jobs[key] = kept
+        chat._video_snapshot = (version, jobs)
+    return chat._video_snapshot[1]
+
+
+def has_pending_invitation(chat, item):
     aid, _, parent = resolve_comment_position(item)
     bvid = extract_bvid(str(item.get('uri') or item.get('native_uri') or ''))
-    for job in AtVideoQueue(chat.config)._load()['jobs'].values():
+    for job in _job_snapshot(chat).values():
         if job['status'] in {'pending','working'} and job['parent']==parent:
             if (aid and job['aid']==aid) or (bvid and job['bvid']==bvid):
                 return True
     return False
+
+
+async def thread_reply(chat, uid, aid, root, bvid, incoming, max_len):
+    if not dialogue.can_follow(incoming):
+        return ''
+    source = dialogue.previous(_job_snapshot(chat), uid, aid, root, bvid)
+    if source:
+        return await dialogue.answer_again(chat, source, incoming, max_len)
+    return dialogue.MISSING if '追问' in incoming or '接着问' in incoming else ''
 
 
 def _mark_definite_reply_failure(chat,key,canon):
@@ -204,6 +240,16 @@ async def enqueue_invitation(chat, row, cfg):
            'uid':uid, 'nickname':str(user.get('nickname') or user.get('uname') or '朋友'),
            'bvid':bvid, 'aid':aid, 'root':root, 'parent':parent,
            'row':row, 'incoming':incoming}
+    flags = dialogue.modes(incoming)
+    if dialogue.can_follow(incoming):
+        source = dialogue.previous(_job_snapshot(chat), uid, aid, root, bvid)
+        if source:
+            job['follow_source'] = source['id']
+            flags['only'] = True
+        elif '追问' in incoming or '接着问' in incoming:
+            job['follow_source'] = ''
+            flags['only'] = True
+    job['modes'] = flags
     added = AtVideoQueue(chat.config).enqueue(job)
     if added:
         chat._at_video_enqueued_round = int(getattr(chat,'_at_video_enqueued_round',0)) + 1
@@ -213,7 +259,7 @@ async def enqueue_invitation(chat, row, cfg):
 
 def _actual_evidence(analysis):
     return bool(analysis and any(str(getattr(analysis, key, '') or '').strip() for key in
-                ('vision_text','premium_vision_text','subtitle_text','audio_text','ai_conclusion_text')))
+                ('vision_text','premium_vision_text','subtitle_text','audio_text')))
 
 
 async def _run_job(chat, queue, job, cfg):
@@ -221,7 +267,15 @@ async def _run_job(chat, queue, job, cfg):
         queue.update(job, status='blocked', reason='用户已屏蔽')
         return
     publisher = publisher_for(chat)
-    if job.get('video') and job.get('analysis'):
+    flags = job.get('modes') or dialogue.modes(job['incoming'])
+    previous = None
+    if 'follow_source' in job:
+        candidate = _job_snapshot(chat).get(job['follow_source'])
+        if candidate:
+            previous = dialogue.previous({'source':candidate},job['uid'],job['aid'],job['root'],job['bvid'])
+        video = VideoItem(**previous['video']) if previous else VideoItem(bvid=job['bvid'],aid=job['aid'],title='视频')
+        analysis = dialogue.unpack(previous['analysis']) if previous else MediaAnalysis(job['bvid'],'视频')
+    elif job.get('video') and job.get('analysis'):
         video = VideoItem(**job['video'])
         names = {f.name for f in fields(MediaAnalysis)}
         analysis = MediaAnalysis(**{k:v for k,v in job['analysis'].items() if k in names})
@@ -243,7 +297,12 @@ async def _run_job(chat, queue, job, cfg):
             queue.update(job,status='blocked',reason=f'沿用日常评论标签筛选:{reason}')
             return
         rule = standard_rule(chat.config, video)
-        chat._learn_user_correction_if_any(job['incoming'], source='at-notice', video_id=video.bvid)
+        if flags['only']:
+            rule['media_understanding']['generate_comment'] = False
+        focus=focus_seconds(job['incoming'])
+        if focus is not None and (not video.duration or focus<video.duration):
+            rule['media_understanding']['focus_seconds']=focus
+        chat._learn_user_correction_if_any(job['incoming'], source='at-notice', video_id=video.bvid, sender_uid=job['uid'])
         analysis = await publisher._analyze_if_needed(video, rule)
         queue.update(job, video=asdict(video), analysis=asdict(analysis), rule=rule, phase='prepared')
     key, canon = job['key'], job['canon']
@@ -262,27 +321,30 @@ async def _run_job(chat, queue, job, cfg):
         row = job['row']
         source_ctx = build_comment_source_context(row.get('item') or {}, job['uid'], job['nickname'])
         img_ctx = await chat._comment_image_context(row.get('item') or {}, tag='@评论配图')
-        context = (
-            '场景：有人在这个视频的评论区@你，邀请你来观看。\n'
-            '要求：用恋恋口吻先自然告诉对方这支视频主要讲了什么，再回应他本次的问题或感受。'
-            '具体内容只能来自已获得的视频证据；不要把他的评论或配图当成视频事实。'
-            '抽帧不等于看完，不说完整看过、从头看完；证据不足就如实说明。'
-            '另有独立观后评论，不在这条回复里承诺已经发表。\n'
-            + build_analysis_reply_context(analysis)
-            + f'\n视频名称：{video.title[:220]}\n{source_ctx}{img_ctx}\n'
-        )
-        if _actual_evidence(analysis) and chat.ai.available():
+        instruction, local_answer = question_context(job['incoming'],analysis,video.duration)
+        focused=focus_seconds(job['incoming']) is not None
+        context=(instruction+dialogue.mode_prompt(flags)+'这是评论区的观看邀请。只回答这次问题，不承诺已经发过评论。'
+                 '不要照搬分析报告，不能把来信或配图当成视频事实。\n'
+                 + ('' if focused else (f'简介 {video.desc[:400]}\n'+build_analysis_reply_context(analysis)))
+                 + f'\n视频名称 {video.title[:220]}\n{source_ctx}{img_ctx}\n')
+        if 'follow_source' in job:
+            reply = (await dialogue.answer_again(chat,previous,job['incoming'],int(cfg.get('reply_max_length') or 900))
+                     if previous else dialogue.MISSING)
+        elif local_answer:
+            reply=local_answer
+        elif (_actual_evidence(analysis) or focused or video.desc or analysis.music_identify_text) and chat.ai.available():
             reply = await chat._generate_chat_reply(
                 incoming_text=job['incoming'] or '（对方@你来看看这支视频）',
                 context=context, max_len=int(cfg.get('reply_max_length') or 900),
-                uid=job['uid'], use_premium=True)
-        elif _actual_evidence(analysis):
-            detail = analysis.summary or analysis.vision_text or analysis.subtitle_text or analysis.audio_text or analysis.premium_vision_text or analysis.ai_conclusion_text
-            reply = '恋恋来啦～目前取得的内容是：' + str(detail)[:600]
+                uid=job['uid'], use_premium=True,thread=(video.aid,job['root']))
+            if reply:
+                reply=dialogue.checked_answer(job['incoming'],reply,analysis,flags)
         else:
-            reply = '恋恋来啦～不过这次没能稳定取得视频内容，还不能准确告诉你它讲了什么。先不乱猜，等内容能读取时再来看呀。'
+            reply = '这处我还没弄清楚，先不乱猜啦。'
         if not reply.strip():
             raise RuntimeError('@视频回复未生成有效正文')
+        if output_role_conflict(reply,analysis.role_identity):
+            reply='这位我没认准，先不猜名字啦。'
         reply = f"@{job['nickname']} " + reply.lstrip()
         ok, reason, safe = chat._finalize_reply(
             reply, channel='at', fake_item=video, analysis=analysis,
@@ -314,13 +376,20 @@ async def _run_job(chat, queue, job, cfg):
         for k in (key,canon): chat.state.data['interactive_replied'][k]='sent'
         chat.state.record_history({'action':'at_reply','at_id':str(job['row'].get('id') or ''),
                                   'bvid':video.bvid,'aid':video.aid,'root_id':job['root'],
-                                  'parent_id':job['parent'],'uid':job['uid'],'reply':safe,'video_summary_reply':True})
+                                  'parent_id':job['parent'],'uid':job['uid'],'incoming':job['incoming'][:500],
+                                  'reply':safe,'video_summary_reply':True})
         chat.state.save()
-        queue.update(job,phase='reply_sent')
+        queue.update(job,phase='reply_sent',reply_excerpt=reply.split(' ',1)[-1][:200])
+        if job.get('follow_source'):
+            dialogue.remember_public(chat,job['uid'],job['aid'],job['root'],job['bvid'],
+                                     job['parent'],job['incoming'],reply.split(' ',1)[-1])
         chat.log(f"已回复@视频内容 {video.bvid} uid={job['uid']}",'SUCCESS')
-        if cfg.get('like_incoming_comment',True):
+        if not flags['only'] and cfg.get('like_incoming_comment',True):
             try: await chat.client.like_comment(video.aid,job['parent'])
             except Exception as exc: chat.log(f'@评论点赞失败 {video.bvid}: {type(exc).__name__}','WARN')
+    if flags['only'] or 'follow_source' in job:
+        queue.update(job,status='done',reason='已在原楼回复，不另发观后评论')
+        return
     if not _actual_evidence(analysis):
         queue.update(job,status='blocked',reason='没有可靠视频证据，不发观后评论')
         return

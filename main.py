@@ -72,6 +72,9 @@ def _mode_owner_alive(pid: int, mode: str) -> bool:
 
 def _lower_background_priority() -> None:
     if os.name == "nt":
+        # Set the BLAS pool size before the video and chat workers import NumPy.
+        if not any(os.environ.get(name) for name in ("OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_NUM_THREADS")):
+            os.environ["OPENBLAS_NUM_THREADS"] = "2"
         import ctypes
         from ctypes import wintypes
 
@@ -507,6 +510,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command in {'run', 'once', 'chat-run', 'chat-once', 'health-run'} and (_MODE_LOCK_ROOT / '.supervisor_stop').exists():
+        print('机器人保持人工暂停；请使用 python supervisor.py resume 恢复。')
+        return 0
     if (_MODE_LOCK_ROOT / '.production-root.json').is_file():
         requested = Path(args.config)
         resolved = requested.resolve() if requested.is_absolute() else (_MODE_LOCK_ROOT / requested).resolve()

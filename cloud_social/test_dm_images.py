@@ -64,6 +64,19 @@ class DMImageTests(unittest.IsolatedAsyncioTestCase):
         self.svc.upload_picture.assert_not_awaited()
         self.svc.ai.reply.assert_not_awaited()
 
+    async def test_both_orders_merge_into_one_question_with_one_receipt(self):
+        for first,second in ((self.message(1,1,{'content':'这是谁？'}),self.message(2,2,{'url':IMAGE_URL})),
+                             (self.message(3,2,{'url':IMAGE_URL}),self.message(4,1,{'content':'这是谁？'}))):
+            await self.poll(first,second)
+            key='dm:101:'+second['msg_key']
+            self.assertEqual(self.store.job('dm:101:'+first['msg_key'])['status'],'coalesced')
+            data=json.loads(self.store.job(key)['payload'])
+            self.assertEqual((data['incoming'],data['image_url']),('这是谁？',IMAGE_URL))
+            self.store.update_job(key,status='unknown')
+            self.assertEqual(self.store.job('dm:101:'+first['msg_key'])['status'],'unknown')
+        self.assertEqual(self.store.dm_quality(time.time()-90)['turns'],2)
+        self.svc.ai.reply.assert_not_awaited()
+
     async def test_question_routes_one_image_to_vision(self):
         await self.poll(self.message(1, 2, {'url': IMAGE_URL}), self.message(2, 1, {'content': '这是谁？'}))
         self.store.update_job('dm:101:1', status='sent')
@@ -111,5 +124,5 @@ class DMImageTests(unittest.IsolatedAsyncioTestCase):
     def test_image_urls_are_restricted_to_bilibili_cdn(self):
         self.assertEqual(safe_url('//message.biliimg.com/bfs/im/test.jpg'), IMAGE_URL)
         for url in ('https://message.biliimg.com.attacker.invalid/x', 'https://127.0.0.1/x',
-                    'https://u@i0.hdslb.com/x', 'https://i0.hdslb.com:8080/x'):
+                    'https://u'+'@i0.hdslb.com/x', 'https://i0.hdslb.com:8080/x'):
             self.assertEqual(message_url(self.message(1, 2, {'url': url})), '')

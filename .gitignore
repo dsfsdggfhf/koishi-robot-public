@@ -14,3 +14,15 @@ backups/
 *.pem
 *.key
 pairing_verifier.json
+*.lock
+.supervisor_stop
+*.log
+*.db
+*.db-*
+*.env
+*.bak
+*.session
+*.cookie
+cookies*.txt
+watched*.json
+smtp.json

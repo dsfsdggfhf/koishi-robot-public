@@ -190,7 +190,8 @@ def _looks_low_quality_comment(text: str) -> str:
     return ""
 
 
-def validate_comment(text: str, forbidden_words: Iterable[str], marker: str = "", require_marker: bool = True) -> tuple[bool, str, str]:
+def validate_comment(text: str, forbidden_words: Iterable[str], marker: str = "", require_marker: bool = True,
+                     *, matched_details: int = 0) -> tuple[bool, str, str]:
     text = sanitize_bilibili_comment_risk_text(text)
     text = ensure_marker(text, marker, require_marker)
     if not text:
@@ -204,6 +205,10 @@ def validate_comment(text: str, forbidden_words: Iterable[str], marker: str = ""
     if inj:
         return False, "疑似提示词注入内容", text
     lowq = _looks_low_quality_comment(text)
+    # A concrete object or operation from the material need not include
+    # stock words such as “镜头”. All hard checks and minimum substance still apply.
+    if lowq == "缺少具体内容细节" and matched_details >= 2:
+        lowq = ""
     if lowq:
         return False, lowq, text
     return True, "ok", text

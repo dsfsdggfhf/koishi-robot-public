@@ -152,8 +152,8 @@ def restore(blob,private,target):
 
 
 def export(private):
-    # Authorized_keys forced-command entry. Read only encrypted backup objects;
-    # no shell, arbitrary files, or caller-provided remote paths.
+    # No shell or caller-provided paths. Uploads require a separate application
+    # signature and can update only the optional watched-video catalog.
     folder=Path(private)/'encrypted_backups'
     request=json.loads(sys.stdin.readline(2048))
     if request.get('action')=='list':
@@ -171,6 +171,9 @@ def export(private):
         store=Store(Path(private)/'state.sqlite3')
         store.set('offsite_verified_at',time.time());store.db.close()
         sys.stdout.write('ok')
+    elif request.get('action')=='catalog-v1':
+        from .catalog_sync import accept
+        sys.stdout.write(accept(Path(private),request,sys.stdin))
     else:raise ValueError('invalid_backup_action')
 
 
