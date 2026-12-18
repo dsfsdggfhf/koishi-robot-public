@@ -1473,6 +1473,14 @@ class BiliClient:
             rows = []
         if not isinstance(rows, list):
             raise RuntimeError("收藏夹列表不完整，无法确认收藏状态")
+        # Reuse the authenticated listing. No extra poll or video identifiers.
+        if data.get("count") is not None and int(data["count"]) == len(rows):
+            try:
+                from .utils import save_json_atomic
+                save_json_atomic(resolve_path("data/favorite_capacity.json"),
+                                 {"count": len(rows), "at": int(time.time())})
+            except OSError:
+                pass
         parts = {}
         for row in rows:
             title = str(row.get("title") or "")
@@ -1491,6 +1499,9 @@ class BiliClient:
             parts[number] = row
         if parts and 1 not in parts:
             raise RuntimeError(f"续夹存在但找不到原收藏夹「{name}」")
+        if re.fullmatch(r"[0-9]{4}年[0-9]{2}月", name) and any(
+                not int(row["attr"]) & 1 for row in parts.values()):
+            raise FavoriteFolderLimit("同名月度收藏夹为公开状态，停止归档以保护隐私")
         return parts
 
     async def _favorite_write(self, marker: Path, write):
@@ -1547,7 +1558,7 @@ class BiliClient:
                         raise FavoriteFolderLimit("此收藏夹因数量上限暂缓创建")
                     try:
                         await self._favorite_write(marker, lambda: favorite_list.create_video_favorite_list(
-                            title=title, introduction=f"每日自动收藏 {title}", private=private,
+                            title=title, introduction=f"每月自动收藏 {title}" if re.fullmatch(r"[0-9]{4}年[0-9]{2}月", folder_name) else title, private=private,
                             credential=self.credential))
                     except ResponseCodeException as exc:
                         if exc.code != 11002:

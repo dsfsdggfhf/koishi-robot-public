@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .game_guard import gate as game_gate
+
 import asyncio
 import json
 import os
@@ -157,14 +159,13 @@ class HealthMonitor:
 
     async def run_forever(self) -> None:
         self.log(f"健康检查已启动，每 {self.interval} 秒检查一次。")
-        # 启动后先做一次检查。
-        await self.check_once()
         while True:
-            await asyncio.sleep(self.interval)
             try:
+                await game_gate.wait(self.log)
                 await self.check_once()
             except Exception as exc:
                 self.log(f"健康检查异常：{exc}", "ERROR")
+            await asyncio.sleep(self.interval)
 
     @staticmethod
     def _is_rate_limited(exc: Exception) -> bool:

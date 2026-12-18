@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .game_guard import gate as game_gate
+
 
 
 import asyncio
@@ -2655,6 +2657,7 @@ class InteractiveChatBot:
 
             try:
 
+                await game_gate.wait(self.log)
                 result = await self.run_once()
 
                 total = result["dm"] + result["comment"] + result["at"] + result["dynamic"]

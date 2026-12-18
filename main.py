@@ -70,18 +70,24 @@ def _mode_owner_alive(pid: int, mode: str) -> bool:
     return process_matches(pid, _MODE_LOCK_ROOT, mode) is not False
 
 
+async def _wait_before_worker_load() -> None:
+    # Keep large modules, video models and media indexes unloaded during a game.
+    from bili_social_bot.game_guard import gate
+    await gate.wait(lambda msg: print(msg, flush=True))
+
+
 def _lower_background_priority() -> None:
     if os.name == "nt":
         # Set the BLAS pool size before the video and chat workers import NumPy.
-        if not any(os.environ.get(name) for name in ("OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_NUM_THREADS")):
-            os.environ["OPENBLAS_NUM_THREADS"] = "2"
+        for name in ("OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+            os.environ[name] = "1"
         import ctypes
         from ctypes import wintypes
 
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.GetCurrentProcess.restype = wintypes.HANDLE
         kernel.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-        if not kernel.SetPriorityClass(kernel.GetCurrentProcess(), subprocess.BELOW_NORMAL_PRIORITY_CLASS):
+        if not kernel.SetPriorityClass(kernel.GetCurrentProcess(), subprocess.IDLE_PRIORITY_CLASS):
             print("无法降低后台优先级，继续按原优先级运行。", file=sys.stderr)
 
 
@@ -229,6 +235,7 @@ async def cmd_run(config_path: str) -> int:
             print(_mode_lock_message("run"))
             return 3
         _lower_background_priority()
+        await _wait_before_worker_load()
         SocialBot = _load_social_bot_class()
         cfg = load_config(config_path)
         bot = SocialBot(cfg)
@@ -264,6 +271,7 @@ async def cmd_chat_run(config_path: str) -> int:
             print(_mode_lock_message("chat-run"))
             return 3
         _lower_background_priority()
+        await _wait_before_worker_load()
         from bili_social_bot.chat_bot import InteractiveChatBot
         cfg = load_config(config_path)
         bot = InteractiveChatBot(cfg)
@@ -298,6 +306,8 @@ async def cmd_health_run(config_path: str) -> int:
         if not acquired:
             print(_mode_lock_message("health-run"))
             return 3
+        _lower_background_priority()
+        await _wait_before_worker_load()
         from bili_social_bot.health import HealthMonitor
         cfg = load_config(config_path)
         mon = HealthMonitor(cfg)

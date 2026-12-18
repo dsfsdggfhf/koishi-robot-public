@@ -1,6 +1,8 @@
 """视频评论区的 @ 邀请：持久化任务、共享观看结果、标准观后评论。"""
 from __future__ import annotations
 
+from .game_guard import gate as game_gate
+
 import asyncio
 import copy
 import hashlib
@@ -446,6 +448,9 @@ async def run_pending(chat, cfg):
         chat.log(f'Bilidown定时清理跳过: {type(exc).__name__}', 'WARN')
     queue = AtVideoQueue(chat.config)
     for _ in range(max(1,min(2,int(cfg.get('max_replies_per_run',2) or 2)))):
+        # Do not claim a lease and then let it expire while waiting for a game.
+        if game_gate.busy():
+            return
         job = queue.claim()
         if not job:
             return

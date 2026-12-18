@@ -119,6 +119,15 @@ def owned_pids(root: Path, mode: str) -> list[int]:
     if os.name != 'nt':
         return [int(p.name) for p in Path('/proc').iterdir()
                 if p.name.isdigit() and process_matches(int(p.name), root, mode) is True]
+    return [pid for pid, name in windows_processes()
+            if name in {'python.exe', 'pythonw.exe', 'python3.exe'}
+            and process_matches(pid, root, mode) is True]
+
+
+def windows_processes() -> list[tuple[int, str]]:
+    """Only executable names and process IDs, without reading command lines."""
+    if os.name != 'nt':
+        return []
     import ctypes
     from ctypes import wintypes
     class Entry(ctypes.Structure):
@@ -141,9 +150,7 @@ def owned_pids(root: Path, mode: str) -> list[int]:
         entry.dwSize = ctypes.sizeof(entry)
         more = kernel.Process32FirstW(handle, ctypes.byref(entry))
         while more:
-            if entry.szExeFile.lower() in {'python.exe', 'pythonw.exe', 'python3.exe'}:
-                if process_matches(entry.th32ProcessID, root, mode) is True:
-                    result.append(int(entry.th32ProcessID))
+            result.append((int(entry.th32ProcessID), entry.szExeFile.lower()))
             more = kernel.Process32NextW(handle, ctypes.byref(entry))
     finally:
         kernel.CloseHandle(handle)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .game_guard import gate as game_gate
+
 import asyncio
 import json
 import random
@@ -280,6 +282,7 @@ class SocialBot:
             await self._run_share_rules(force=force)
             await self._run_nightly_greeting(force=force)
             await self._run_morning_greeting(force=force)
+            await game_gate.wait(self.log)
             await self._run_learn_task(force=force)
             await self._run_learn_daily_report(force=force)
             await self._run_wiki_learning(force=force)
@@ -3015,6 +3018,7 @@ class SocialBot:
         consecutive_509 = 0
         while True:
             try:
+                await game_gate.wait(self.log)
                 await self.run_once(force=False)
                 login_failed = 0
                 consecutive_509 = 0  # 成功一轮，重置限频退避计数
@@ -3398,8 +3402,9 @@ class SocialBot:
         """并发分析多个视频（带错峰，降低对 premium 通道的突发请求），失败返回空分析对象。"""
         if not items:
             return []
-        # 默认并发 2，可经 config analyze_concurrency 调整；并发太高会让一批视频同时打 premium。
-        concurrency = max(1, int(self.config.data.get("analyze_concurrency", 2) or 2))
+        # Avoid overlapping decoders, speech recognition and local vision on Windows.
+        import sys
+        concurrency = 1 if sys.platform == "win32" else max(1, int(self.config.data.get("analyze_concurrency", 2) or 2))
         rl = self.config.data.get("rate_limits") or {}
         if self._slow_window_active(rl):
             sc = int(rl.get("slow_window_analyze_concurrency", 0) or 0)
@@ -3412,6 +3417,7 @@ class SocialBot:
             async with sem:
                 if jitter > 0:
                     await asyncio.sleep(jitter)  # 错峰启动，避免同一分钟集中触发 premium
+                await game_gate.wait(self.log)
                 return await self._analyze_if_needed(item, rule)
 
         return await asyncio.gather(*(one(item, random.uniform(0, max(0.0, stagger_max))) for item in items))
@@ -3451,6 +3457,7 @@ class SocialBot:
                 if self._share_recently(name, uid, item.bvid, rule):
                     self.log(f"跳过已分享视频：to={uid} {item.bvid} {item.title}")
                     continue
+                await game_gate.wait(self.log)
                 analysis = await self._analyze_if_needed(item, rule)
                 note_template = str((recipient or {}).get("note") or "分享一个视频：{title}\n{url}")
                 text = self._format_template(note_template, item, analysis)
@@ -3916,7 +3923,7 @@ class SocialBot:
     async def _like_and_favorite(self, item: VideoItem, rule: dict[str, Any], analysis: MediaAnalysis | None = None) -> None:
         """点赞 + 收藏。
 
-        - 每日日期夹：所有评论过的视频都收藏。
+        - 每月私密夹：所有评论过的视频都收藏。
         - 「恋恋喜欢的视频」：只有 Koishi 判断真正喜欢的才收藏。
         失败会重试最多 3 次。
         """
@@ -3924,7 +3931,7 @@ class SocialBot:
         want_like = bool(engage.get("like", True))
         want_favorite = bool(engage.get("favorite", True))
         from datetime import datetime
-        date_folder = datetime.now().strftime("%Y年%m月%d日")
+        date_folder = datetime.now().strftime("%Y年%m月")
 
         if want_like:
             last_err = None
@@ -3944,7 +3951,7 @@ class SocialBot:
                 self.log(f"点赞最终失败 {item.bvid}：{last_err}", "ERROR")
 
         if want_favorite:
-            # 每日日期夹：必收藏。
+            # 每月私密夹：必收藏，单夹满后沿用两位序号。
             await self._favorite_with_retry(item, date_folder)
             # 「恋恋喜欢的视频」：判断喜欢才收藏。
             love_folders = [str(x) for x in (engage.get("love_folders") or ["恋恋喜欢的视频"]) if str(x).strip()]
