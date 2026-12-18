@@ -25,13 +25,18 @@ from . import features, personal, play, watched
 from .consent import optout_command
 from .conversation import SHORT, auto_notice, expired_greeting
 from .dm_images import image_data_url, message_url
-from .role_gallery import RoleGallery
+from .role_gallery import IDENTIFY, RoleGallery
 
 LOG=logging.getLogger('koishi.cloud')
 TZ=ZoneInfo('Asia/Shanghai')
 IMAGE_FALLBACK='这张图我暂时没看清，方便的话可以再发一张，或者告诉我你想问哪里呀～'
 PROACTIVE_KINDS={'morning','nightly','event','birthday','birthday_card','announcement','greeting_notice','reminder'}
 ANNOUNCEMENT_LINK=re.compile(r'https://b23\.tv/[a-zA-Z0-9]{1,32}')
+
+
+def _image_question(text):
+    # Upload and question may arrive in either order. Keep the same adjacency checks.
+    return asks_about_previous_image(text) or bool(IDENTIFY.fullmatch(str(text or '').strip()))
 
 
 def validate_text(text):
@@ -377,7 +382,7 @@ class Service:
                 if not command and not body:
                     if new_image_flow and str(message.get('msg_type'))=='2' and not text.strip():
                         previous=immediate_previous_user_text(messages,message,uid)
-                        if asks_about_previous_image(previous):
+                        if _image_question(previous):
                             preceding=next((r for r in reversed(messages)
                                 if int(r.get('msg_seqno') or 0)<payload['seq'] and str(r.get('sender_uid'))==uid),None)
                             prior=self.store.job('dm:'+uid+':'+str(preceding.get('msg_key') or preceding.get('msg_seqno'))) if preceding else None
@@ -387,7 +392,7 @@ class Service:
                                 text=previous
                                 payload.update(incoming=text)
                                 payload['merged_ids']=[prior['id']]
-                    if new_image_flow and asks_about_previous_image(text):
+                    if new_image_flow and _image_question(text):
                         image=message if str(message.get('msg_type'))=='2' else immediate_previous_user_image(messages,message,uid)
                         url=message_url(image)
                         if url:

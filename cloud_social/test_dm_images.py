@@ -77,6 +77,27 @@ class DMImageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.dm_quality(time.time()-90)['turns'],2)
         self.svc.ai.reply.assert_not_awaited()
 
+    async def test_role_wording_in_both_orders(self):
+        from .service import _image_question
+        for i, question in enumerate(('图里是谁？', '这张图是谁', '这个是哪个角色', '识别角色')):
+            for direction in range(2):
+                first = i * 4 + direction * 2 + 1
+                if direction:
+                    await self.poll(self.message(first, 2, {'url': IMAGE_URL}),
+                                    self.message(first + 1, 1, {'content': question}))
+                else:
+                    await self.poll(self.message(first, 1, {'content': question}),
+                                    self.message(first + 1, 2, {'url': IMAGE_URL}))
+                key = 'dm:101:' + str(first + 1)
+                combined = json.loads(self.store.job(key)['payload'])
+                self.assertEqual(combined['incoming'], question)
+                self.assertEqual(combined.get('image_url'), IMAGE_URL, (question, direction))
+                self.assertEqual(self.store.job('dm:101:' + str(first))['status'], 'coalesced')
+                self.store.update_job(key, status='unknown')
+        for text in ('别识别角色', '不要识别这张图', '收到', ''):
+            self.assertFalse(_image_question(text))
+        self.svc.ai.reply.assert_not_awaited()
+
     async def test_question_routes_one_image_to_vision(self):
         await self.poll(self.message(1, 2, {'url': IMAGE_URL}), self.message(2, 1, {'content': '这是谁？'}))
         self.store.update_job('dm:101:1', status='sent')
