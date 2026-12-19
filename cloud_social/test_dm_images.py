@@ -26,6 +26,7 @@ class DMImageTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.store.db.close)
         self.svc.cfg = {'listen_since': time.time()-600, 'stickers_dir': str(root),
                         'vision_provider': {'id': 'rightapi_vision'}}
+        self.svc.sticker_library = {'可爱':[root/'sticker.png']}
         self.svc.me = '999'
         self.svc.credential = object()
         self.svc.log = lambda *args, **kwargs: None
@@ -44,6 +45,17 @@ class DMImageTests(unittest.IsolatedAsyncioTestCase):
              patch('cloud_social.service.session.fetch_session_msgs', AsyncMock(return_value={'messages': messages})):
             await self.svc.poll()
 
+    async def test_disabled_chat_records_optout_and_never_catches_up(self):
+        from . import panel
+        panel.controls(self.store.db,panel.DM,False)
+        first=self.message(1,1,{'content':'普通问题'})
+        await self.poll(first,self.message(2,1,{'content':'拒收'}))
+        self.assertTrue(self.store.user('101')['flags']['no_proactive'])
+        panel.controls(self.store.db,panel.DM,True)
+        await self.poll(first)
+        self.assertEqual(self.store.job('dm:101:1')['status'],'blocked')
+        self.svc.ai.reply.assert_not_awaited()
+
     async def test_bare_image_uses_local_sticker_and_deduplicates(self):
         msg = self.message(1, 2, {'url': IMAGE_URL})
         await self.poll(msg)
@@ -54,6 +66,16 @@ class DMImageTests(unittest.IsolatedAsyncioTestCase):
                                           self.svc.upload_picture.return_value)
         self.svc.ai.reply.assert_not_awaited()
         self.assertEqual(self.store.stats(), {'sent': 1})
+
+    async def test_distress_and_untagged_pictures_avoid_random_stickers(self):
+        await self.poll(self.message(1,1,{'content':'我今天很难过'},age=20),
+                        self.message(2,2,{'url': IMAGE_URL}))
+        job=self.store.job('dm:101:2')
+        self.assertFalse(json.loads(job['payload'])['sticker_mood'])
+        self.assertNotIn('～',job['body'])
+        self.svc.sticker_library={}
+        await self.poll(self.message(3,2,{'url': IMAGE_URL},uid='101'))
+        self.assertFalse(json.loads(self.store.job('dm:101:3')['payload'])['sticker_mood'])
 
     async def test_excluded_sticker_uses_text_without_model(self):
         self.store.update_user('101', no_stickers=True)

@@ -182,6 +182,13 @@ def _check_writing(question, text, analysis, focused):
     subtitle = '字幕' in topic and not physical
     if subtitle and not focused:
         lines.extend(_normal(s) for s in getattr(analysis,'subtitle_text','').splitlines())
+    if not subtitle and (physical or _DISPLAY.search(text)) and (numbers or len(quotes)>1):
+        # Do not assemble a sign and a score from unrelated shots.
+        labels=[_normal(m[1]) for m in _QUOTES.finditer(text) if m[0][0]!='《']
+        if labels and not re.search(r'接着|然后|换成|变成|转场|下一(?:秒|幕)',text):
+            if not any(all(any(_contains(s,label) for s in group) for label in labels+numbers)
+                       for group in frames):
+                return _UNREAD
     for lang in _LANGUAGE.findall(text):
         if not any(re.search(_SCRIPTS[lang], line,re.I) for line in lines):
             return _UNREAD
@@ -255,6 +262,34 @@ def _binding(source, names, action, obj):
     return False
 
 
+def _speaker_issue(text,analysis,focused):
+    identity=getattr(analysis,'role_identity',{}) or {}
+    groups=identity.get('assertion_aliases',{})
+    sources=(getattr(analysis,'focus_audio',''),) if focused else (
+        getattr(analysis,'subtitle_text',''),getattr(analysis,'audio_text',''))
+    lines=[line.strip() for source in sources for line in source.splitlines()]
+    names=set(identity.get('confirmed',())) | set(groups)
+    if not names:
+        return ''
+    for sentence in sentences(text):
+        if _NOT_FACT.search(sentence):
+            continue
+        for name in names:
+            aliases={name,*(n for n in groups.get(name,()) if len(n)>=2)}
+            who='(?:'+'|'.join(re.escape(n) for n in sorted(aliases,key=len,reverse=True))+')'
+            quote=re.search(who+r'(?:说|喊|唱|问|回)(?:了句|了一句|的是|道|了)?[：:，, ]*[“「『"]([^”」』"\n]{1,90})',sentence)
+            if quote:
+                label=re.compile(r'^(?:【'+who+r'】|'+who+r'(?:说|喊|唱|问|回)?[：:])\s*')
+                if not any(label.match(line) and _contains(_normal(label.sub('',line)),_normal(quote[1]))
+                           for line in lines):
+                    return '这句话和说话的人还没对上，我先不把台词算在谁头上。'
+            relation=re.search(who+r'(?:是|就是|原来是)[^，。！？\n]{1,12}的(?:妹妹|姐姐|哥哥|弟弟|主人|式神|恋人|师父|徒弟)',sentence)
+            if relation and not any(_normal(relation[0]) in _normal(line)
+                                    and not _NOT_FACT.search(line) for line in lines):
+                return '这段里没有核准两人的关系，我先不猜。'
+    return ''
+
+
 def _actor_claims(text, analysis, focused):
     identity = getattr(analysis, 'role_identity', {}) or {}
     confirmed = set(identity.get('confirmed', ()))
@@ -318,7 +353,8 @@ def sentences(text):
 
 def context_issue(text, analysis, *, question='', focused=False):
     # Rewriting just one sentence can leave an invented punchline or actor.
-    issue = _trade_issue(text,analysis,focused) or _actor_claims(text,analysis,focused)
+    issue = (_trade_issue(text,analysis,focused) or _speaker_issue(text,analysis,focused)
+             or _actor_claims(text,analysis,focused))
     if issue:
         return issue
     section = _SECTION.search(question)

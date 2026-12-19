@@ -58,7 +58,18 @@ class VisionRouting:
         self._refresh_at = now + self.REFRESH_SECONDS
         return self._history
 
-    def _claim_probe(self, provider, now):
+    def _interval(self, rows):
+        # Require two full windows of evidence before extending recovery.
+        if len(rows) < 2 * self.MIN_SAMPLES:
+            return self.PROBE_SECONDS
+        recent = sorted(rows, key=lambda r: r[0])[-20:]
+        if sum(ok for _, ok in recent) <= 5 or not any(ok for _, ok in recent[-8:]):
+            return 4 * 3600
+        if sum(ok for _, ok in recent) < 10:
+            return 3600
+        return self.PROBE_SECONDS
+
+    def _claim_probe(self, provider, now, interval):
         # A new decision starts a quiet interval. Subsequent processes share the
         # same claim, so restarting workers cannot cause repeated recovery calls.
         key = hashlib.sha256(json.dumps(self._key(provider)).encode()).hexdigest()
@@ -71,7 +82,7 @@ class VisionRouting:
                 if created.rowcount:
                     return False
                 claimed = db.execute('UPDATE probes SET attempted_at=? WHERE provider=? AND attempted_at<=?',
-                                     (now, key, now - self.PROBE_SECONDS))
+                                     (now, key, now - interval))
                 return bool(claimed.rowcount)
         except (OSError, sqlite3.Error):
             return False
@@ -83,17 +94,20 @@ class VisionRouting:
         now = time.time() if now is None else now
         history = self._recent(now)
         rates = {}
+        interval = self.PROBE_SECONDS
         for index, provider in enumerate(providers):
             rows = history.get(self._key(provider), ())
             # Cached samples expire even within the short read-cache interval.
             rows = [row for row in rows if 0 <= now - row[0] <= self.WINDOW_SECONDS]
             if len(rows) >= self.MIN_SAMPLES:
+                if index == 0:
+                    interval = self._interval(rows)
                 rates[index] = sum(success for _, success in rows) / len(rows)
         best = max(rates, key=rates.get, default=0)
         if (best == 0 or 0 not in rates or rates[best] < 0.8
                 or rates[best] - rates[0] < 0.2):
             return providers
         ordered = [providers[best]] + providers[:best] + providers[best + 1:]
-        if self._claim_probe(providers[0], now):
+        if self._claim_probe(providers[0], now, interval):
             return providers
         return ordered

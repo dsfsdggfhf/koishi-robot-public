@@ -14,7 +14,7 @@ import subprocess
 import threading
 import tempfile
 from functools import lru_cache
-from . import frame_ocr, scene_checks, scene_selection, video_quality
+from . import frame_ocr, media_work, scene_checks, scene_selection, video_insight, video_quality
 import uuid
 from urllib.parse import parse_qs, urlsplit
 from contextlib import contextmanager
@@ -376,7 +376,8 @@ class MediaAnalyzer:
             worker._shared_media_root = self.cache_dir
             worker.cache_dir = self.cache_dir / "pages" / f"p{page}"
             worker.cache_dir.mkdir(parents=True, exist_ok=True)
-        return await worker._analyze(client, item, rule, knowledge_text, persona_prompt)
+        with media_work.analysis_job(worker.cache_dir,item.bvid):
+            return await worker._analyze(client, item, rule, knowledge_text, persona_prompt)
 
     @property
     def _download_root(self) -> Path:
@@ -421,7 +422,6 @@ class MediaAnalyzer:
                 jiji_cached_source = self._find_jijidown_video(item, cfg, cached)
                 if jiji_cached_source:
                     self._delete_jijidown_source(jiji_cached_source, cfg, cached)
-                self._cleanup_temp_files(item.bvid)  # 缓存命中也可能残留 wav/mp4，顺手清理
                 return cached
         if not cfg.get("enabled", self.enabled):
             return analysis
@@ -548,7 +548,7 @@ class MediaAnalyzer:
                             video_path, item, cfg, analysis
                         )
                         if managed_video_path:
-                            wav = self.cache_dir / item.bvid / "audio.wav"
+                            wav = media_work.folder(self.cache_dir,item.bvid) / "audio.wav"
                             managed_audio_ready = wav.exists() and wav.stat().st_size > 0
                 else:
                     analysis.audio_text = await self._download_audio_and_transcribe(client, item, cfg, analysis)
@@ -888,6 +888,7 @@ class MediaAnalyzer:
             else:
                 cfg["comment_max_length"] = ev.limit
                 recent = video_quality.style_hint(rule.get("_recent_comment_marks",()))
+                recent += video_insight.direction(analysis,rule)
                 if rule.get("_short_rhythm") and ev.topic in ("comedy", "game", "other"):
                     recent += "评论区常用短句，适合时直接接一句。具体提问和详细邀请优先。"
                 cfg["comment_style"] = recent + ev.instruction() + str(cfg.get("comment_style") or "")
@@ -1177,27 +1178,6 @@ class MediaAnalyzer:
             analysis, cfg, cache_saved=cache_saved, audio_ready=managed_audio_ready
         ):
             self._delete_jijidown_source(managed_video_path, cfg, analysis)
-        # 磁盘清理：分析完成并缓存后，删除大体积临时文件（全片/音频/片段），
-        # 只保留关键帧图片（缓存 JSON 引用它们）。防止 data/media 无限膨胀。
-        try:
-            bdir = self.cache_dir / item.bvid
-            if bdir.is_dir():
-                for p in bdir.glob("video.*"):
-                    p.unlink(missing_ok=True)
-                seg_dir = bdir / "segs"
-                if seg_dir.is_dir():
-                    for p in seg_dir.rglob("*"):
-                        if p.is_file():
-                            p.unlink(missing_ok=True)
-                    try:
-                        seg_dir.rmdir()
-                    except Exception:
-                        pass
-                audio_wav = bdir / "audio.wav"
-                if audio_wav.exists():
-                    audio_wav.unlink(missing_ok=True)
-        except Exception:
-            pass
         return analysis
 
     def _build_storyboards(self, bvid: str, image_paths: list[str], cfg: dict[str, Any],
@@ -1373,41 +1353,6 @@ class MediaAnalyzer:
             return cached
         except Exception:
             return None
-
-    def _cleanup_temp_files(self, bvid: str) -> None:
-        """删除该视频的大体积临时文件（全片/音频/片段），保留关键帧图片与缓存 JSON。
-
-        独立方法：在 analyze 的缓存命中、正常完成、finally（含超时取消）都会调用，
-        防止中断路径残留 wav/mp4 导致磁盘无限膨胀。
-        """
-        try:
-            bdir = self.cache_dir / str(bvid)
-            if not bdir.is_dir():
-                return
-            # 全片视频 / 音频 / 分段片段 / 其它临时文件
-            for pattern in ("video.*", "audio.*", "*.part", "*.ytdl", "*.tmp"):
-                for p in bdir.glob(pattern):
-                    p.unlink(missing_ok=True)
-            seg_dir = bdir / "segs"
-            if seg_dir.is_dir():
-                for p in seg_dir.rglob("*"):
-                    if p.is_file():
-                        p.unlink(missing_ok=True)
-                try:
-                    seg_dir.rmdir()
-                except Exception:
-                    pass
-            # 清理过期的 analysis 缓存（超过 TTL 的）
-            try:
-                import time as _t
-                ttl_hours = int(getattr(self, "cache_ttl_hours", 24) or 24)
-                for p in bdir.glob("analysis_*.json"):
-                    if ttl_hours > 0 and _t.time() - p.stat().st_mtime > ttl_hours * 3600:
-                        p.unlink(missing_ok=True)
-            except Exception:
-                pass
-        except Exception:
-            pass
 
     def _save_analysis_cache(self, bvid: str, cache_key: str, analysis: MediaAnalysis) -> bool:
         try:
@@ -2031,7 +1976,7 @@ class MediaAnalyzer:
             speech_len = len((analysis.audio_text or "").strip())
             if speech_len >= int(fp.get("max_speech_chars", 30) or 30):
                 return
-            wav = self.cache_dir / item.bvid / "audio.wav"
+            wav = media_work.folder(self.cache_dir,item.bvid) / "audio.wav"
             if not wav.exists() or wav.stat().st_size <= 0:
                 return
             res = await asyncio.to_thread(_acr_identify_blocking, str(wav), cfg, _ACR_TMP_DIR,
@@ -2349,7 +2294,7 @@ class MediaAnalyzer:
         if not yt:
             analysis.notes.append("未安装 yt-dlp，跳过视频下载、关键帧和音频分析")
             return ""
-        out_tpl = self.cache_dir / item.bvid / "video.%(ext)s"
+        out_tpl = media_work.folder(self.cache_dir,item.bvid) / "video.%(ext)s"
         out_tpl.parent.mkdir(parents=True, exist_ok=True)
         def finished_files():
             return [p for p in out_tpl.parent.glob("video.*") if p.is_file()
@@ -2526,7 +2471,7 @@ class MediaAnalyzer:
             times.append(int(t2))
         times = sorted(set(times))
 
-        seg_dir = self.cache_dir / item.bvid / "segs"
+        seg_dir = media_work.folder(self.cache_dir,item.bvid) / "segs"
         seg_dir.mkdir(parents=True, exist_ok=True)
         max_height = int(cfg.get("download_max_height", 360) or 360)
         frames: list[str] = []
@@ -2535,12 +2480,6 @@ class MediaAnalyzer:
 
         for i, t in enumerate(times, 1):
             out_tpl = seg_dir / f"seg_{i}.%(ext)s"
-            # 清理旧的同前缀文件，避免 glob 到旧片段。
-            for old in seg_dir.glob(f"seg_{i}.*"):
-                try:
-                    old.unlink()
-                except Exception:
-                    pass
             cmd = [
                 yt, "--no-playlist", "--proxy", "",
                 "--ffmpeg-location", ffmpeg_bin,
@@ -2645,19 +2584,11 @@ class MediaAnalyzer:
             self.logger(f"已有字幕，跳过音频转写：{item.bvid}（{len(analysis.subtitle_text)} 字）")
             return ""
 
-        audio_dir = self.cache_dir / item.bvid
+        audio_dir = media_work.folder(self.cache_dir,item.bvid)
         audio_dir.mkdir(parents=True, exist_ok=True)
         wav = audio_dir / "audio.wav"
         if wav.exists():
             return await asyncio.to_thread(_transcribe_faster_whisper, str(wav), str(cfg.get("asr_model") or "small"))
-        # 清理上次中断留下的半成品（.part/.ytdl），避免污染本次下载。
-        try:
-            for stale in audio_dir.glob("audio.*"):
-                if stale.suffix.lower() in (".part", ".ytdl", ".tmp"):
-                    stale.unlink(missing_ok=True)
-        except Exception:
-            pass
-
         target_url = item.url
         use_dash = False
         if cfg.get("use_dash_audio", True):
@@ -2764,7 +2695,7 @@ class MediaAnalyzer:
         if not ffmpeg_bin:
             analysis.notes.append("未安装 ffmpeg，跳过音频提取")
             return ""
-        wav = self.cache_dir / item.bvid / "audio.wav"
+        wav = media_work.folder(self.cache_dir,item.bvid) / "audio.wav"
         if not wav.is_file() or wav.stat().st_size<=44:
             cmd = [ffmpeg_bin, "-y", "-i", video_path, "-vn", "-ac", "1", "-ar", "16000", str(wav)]
             try:
@@ -3260,6 +3191,8 @@ def _acr_identify_blocking(wav_path: str, cfg: dict, tmp_dir: Path, log=None) ->
 
 
 def _transcribe_faster_whisper(wav_path: str, model_name: str) -> str:
+    if video_insight.silent_wav(wav_path):
+        return ""
     from faster_whisper import WhisperModel
 
     def load():
@@ -3267,14 +3200,18 @@ def _transcribe_faster_whisper(wav_path: str, model_name: str) -> str:
 
     with _WHISPER_MODELS.borrow(("faster", model_name), load) as model:
         segments, _info = model.transcribe(wav_path, vad_filter=True)
-        return "\n".join(seg.text.strip() for seg in segments if seg.text.strip())
+        return video_insight.speech_lines(segments)
 
 
 def _transcribe_whisper(wav_path: str, model_name: str) -> str:
+    if video_insight.silent_wav(wav_path):
+        return ""
     import whisper
 
     with _WHISPER_MODELS.borrow(("openai", model_name), lambda: whisper.load_model(model_name)) as model:
         result = model.transcribe(wav_path)
+        if result.get("segments"):
+            return video_insight.speech_lines(result["segments"])
         return str(result.get("text") or "").strip()
 
 

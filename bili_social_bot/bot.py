@@ -33,7 +33,7 @@ from .emotes import EmoteSelector
 from .free_model_guard import guard_free_model_output
 from .greeting_delivery import (greeting_pause_remaining, greeting_wait_remaining, is_greeting_risk_error, pause_scheduled_greetings)
 from .media import MediaAnalysis, MediaAnalyzer
-from . import video_quality
+from . import video_insight, video_quality
 from .role_identity import output_role_conflict
 from .metrics import emit_round_metrics
 from .morph import apply_morph, current_morph
@@ -3364,6 +3364,9 @@ class SocialBot:
                         self.log(f"已评论 {item.bvid}《{item.title}》：{safe_text}", "SUCCESS")
                     self.state.finish_reserved_video_comment(name, item.bvid, {"action": "comment_sent", "rule": name, "bvid": item.bvid,
                         "text": safe_text, "result": _short_result(result),
+                        **video_insight.series(item),
+                        "audio_source":video_insight.audio_source(analysis),
+                        "screen_frames":len(analysis.screen_lines or {}),
                         "comment_signature": video_quality.body_signature(safe_text),
                         "style_marks": video_quality.style_marks(safe_text),
                         "fumo_suffix": "fumo" in safe_text.casefold() and "fumo" not in plain.casefold(),
@@ -3743,7 +3746,13 @@ class SocialBot:
                 history = state.data.get("history", [])[-300:]
                 pace = next((row.get("pace") for row in reversed(history)
                              if row.get("action") == "community_rhythm"), None)
-                rule = dict(rule, _recent_comment_marks=sorted(marks), _short_rhythm=pace=="short")
+                previous = video_insight.continuity(item,history)
+                if previous:
+                    marks.update(previous.get("style_marks") or ())
+                signal=video_insight.explicit_feedback(history)
+                rule = dict(rule, _recent_comment_marks=sorted(marks),
+                            _short_rhythm=pace=="short" or signal=="brief",
+                            _series_continues=bool(previous), _audience_signal=signal)
             global_media_cfg = self.config.data.get("media_understanding") or {}
             raw_timeout = rule_media_cfg.get(
                 "analysis_total_timeout_seconds",

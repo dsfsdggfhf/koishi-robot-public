@@ -76,6 +76,16 @@ class VisionRoutingTests(unittest.TestCase):
         self.history()
         self.assertEqual(VisionRouting(self.path).order(PROVIDERS, now=self.now), PROVIDERS[::-1])
 
+    def test_sustained_failures_slow_probes_and_keep_fallback(self):
+        self.history(first=3, second=20, total=20)
+        self.assertEqual(self.router.order(PROVIDERS, now=self.now), PROVIDERS[::-1])
+        restart = VisionRouting(self.path)
+        self.assertEqual(restart.order(PROVIDERS, now=self.now+3601), PROVIDERS[::-1])
+        self.assertEqual(restart.order(PROVIDERS, now=self.now+14401), PROVIDERS)
+        self.assertEqual(self.router.order(PROVIDERS, now=self.now+14402), PROVIDERS[::-1])
+        self.history(first=40, second=40, total=40, now=self.now+14500)
+        self.assertEqual(restart.order(PROVIDERS, now=self.now+14501), PROVIDERS)
+
     def test_recovery_slot_is_shared_between_processes(self):
         self.history()
         self.assertEqual(self.router.order(PROVIDERS, now=self.now), PROVIDERS[::-1])

@@ -130,6 +130,8 @@ def check_answer(question, reply, analysis):
     """Only check generated text. A local missing-evidence response is already final."""
     alternative=unverified_claim(reply,question=question)
     if alternative:return alternative
+    issue=context_issue(reply,analysis,question=question,focused=focus_seconds(question) is not None)
+    if issue:return issue
     if output_role_conflict(reply,analysis.role_identity):
         return '这位我没认准，先不猜名字啦。'
     audio,vision=_nearby(question,analysis)

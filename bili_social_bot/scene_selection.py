@@ -27,8 +27,13 @@ def _changes(paths):
             previous=None
             continue
         if previous is not None:
-            delta=sum(abs(a-b) for a,b in zip(previous,current))/len(current)
-            if delta>=9:scores.append((delta,index))
+            # A caption or hand movement may change just one sixth of a row.
+            # Compare small horizontal strips as well as the whole frame.
+            diff=bytes(abs(a-b) for a,b in zip(previous,current))
+            delta=sum(diff)/len(diff)
+            peak=max(sum(diff[i:i+24]) for i in range(0,len(diff),24))/24
+            if delta>=9 or (delta>=1.2 and peak>=55):
+                scores.append((delta+peak*.16,index))
         previous=current
     return sorted(scores,reverse=True)
 
@@ -45,7 +50,20 @@ def highlights(paths,limit):
     # Bound CPU even when importing a very large legacy cache.
     if limit>=3 and n<=120:
         budget=max(1,limit//2)
-        for score,index in _changes(paths):
+        selected_cuts=[]
+        changes=_changes(paths)
+        # Spend the first pass across different moments. Fast flashes should
+        # not consume all pairs before another scene gets a chance.
+        spread=max(2,n//(2*limit))
+        ordered=[]
+        later=[]
+        for score,index in changes:
+            if any(abs(index-cut)<spread for cut in selected_cuts):
+                later.append(index)
+            else:
+                selected_cuts.append(index)
+                ordered.append(index)
+        for index in ordered+later:
             pair={index-1,index}-chosen
             if not pair:continue
             if len(pair)>min(budget,limit-len(chosen)):

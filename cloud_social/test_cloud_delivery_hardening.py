@@ -18,6 +18,7 @@ class DeliveryHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.svc=Service.__new__(Service)
         self.svc.store=self.store;self.svc.me='999';self.svc.credential=object()
         self.svc.private=self.root
+        self.svc.sticker_library={'可爱':[self.root/'sticker.png']}
         self.svc.cfg={'listen_since':time.time()-600,'stickers_dir':str(self.root),
                       'send_gap_seconds':[10,20],'poll_seconds':90,'sticker_probability':0}
         self.svc.log=lambda *a,**k:None
@@ -125,7 +126,7 @@ class DeliveryHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.job('job')['status'],'expired')
 
     async def test_final_expiry_check_after_picture_upload(self):
-        self.enqueue(payload={'reaction':True})
+        self.enqueue(payload={'reaction':True,'sticker_mood':'可爱'})
         (self.root/'sticker.png').write_bytes(b'mocked picture')
         async def upload(*args):
             self.store.db.execute("UPDATE jobs SET expires=0 WHERE id='job'");self.store.db.commit()
@@ -136,7 +137,7 @@ class DeliveryHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.job('job')['status'],'expired')
 
     async def test_preference_change_during_upload_invalidates_generated_body(self):
-        self.enqueue(body='',payload={'seq':1,'incoming':'花盆好看吗？','reaction':True})
+        self.enqueue(body='',payload={'seq':1,'incoming':'花盆好看吗？','reaction':True,'sticker_mood':'可爱'})
         (self.root/'sticker.png').write_bytes(b'mocked picture')
         async def upload(*args):
             self.store.set_preference('101','称呼','新称呼')

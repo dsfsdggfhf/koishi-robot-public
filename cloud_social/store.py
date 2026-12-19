@@ -307,6 +307,69 @@ class Store:
         rows=list(self.db.execute('SELECT sender,text FROM messages WHERE uid=? AND seq<=? AND text!=\'\' ORDER BY seq DESC LIMIT 12',(str(uid),seq)))
         return [{'role':'assistant' if r['sender']==str(me) else 'user','content':r['text']} for r in reversed(rows)]
 
+    def reaction_context(self,uid,seq,received):
+        row=self.db.execute("""SELECT text FROM messages WHERE uid=? AND sender=? AND seq<?
+            AND text!='' AND at BETWEEN ? AND ? ORDER BY seq DESC LIMIT 1""",
+            (str(uid),str(uid),seq,received-300,received)).fetchone()
+        return row[0] if row else ''
+
+    def confirm_echoes(self,uid,me,now):
+        """Use only existing session history. No retry or inferred picture receipts."""
+        changed=0
+        rows=self.db.execute("""SELECT id,payload,body FROM jobs WHERE status='unknown'
+            AND uid=? AND kind='dm' AND body!='' AND json_extract(payload,'$.dispatch_type')='text'
+            AND json_extract(payload,'$.dispatch_at') BETWEEN ? AND ?""",(str(uid),now-86400,now)).fetchall()
+        for row in rows:
+            data=json.loads(row['payload'])
+            start=data['dispatch_at']
+            if not data.get('seq') or data.get('consent') or data.get('reaction'):continue
+            # Require a unique matching message AND a unique candidate attempt.
+            with self.db:
+                matches=self.db.execute("""SELECT id,at FROM messages WHERE uid=? AND sender=? AND seq>?
+                    AND at BETWEEN ? AND ? AND text=? LIMIT 2""",
+                    (str(uid),str(me),data['seq'],int(start),start+90,row['body'])).fetchall()
+                if len(matches)!=1:continue
+                echo=matches[0]
+                other=self.db.execute("""SELECT 1 FROM jobs WHERE uid=? AND id!=? AND body=?
+                    AND status IN ('unknown','dispatching','sent')
+                    AND coalesce(json_extract(payload,'$.dispatch_at'),sent_at,created) BETWEEN ? AND ? LIMIT 1""",
+                    (str(uid),row['id'],row['body'],echo['at']-90,echo['at']+1)).fetchone()
+                if other:continue
+                updated=self.db.execute("""UPDATE jobs SET status='sent',sent_at=?,
+                    payload=json_set(payload,'$.echo_confirmed',1) WHERE id=? AND status='unknown'""",
+                    (echo['at'],row['id']))
+                if updated.rowcount:
+                    changed+=1
+                    self.db.executemany("""UPDATE jobs SET status='sent',sent_at=? WHERE uid=?
+                        AND id=? AND status='unknown' AND body=''""",
+                        ((echo['at'],str(uid),child) for child in data.get('merged_ids',[])))
+        return changed
+
+    def dm_performance(self,since):
+        """Delays from receipt to successful send and model style, with no personal data."""
+        times=[]
+        styles=dict(model_replies=0,wave=0,ya=0,echo_confirmed=0)
+        records=self.db.execute("""SELECT created,sent_at,json_extract(payload,'$.received') AS received,
+            provider,body,json_extract(payload,'$.echo_confirmed') AS confirmed FROM jobs
+            WHERE kind='dm' AND status='sent' AND created>=? AND sent_at IS NOT NULL
+            AND id NOT IN (SELECT child.value FROM jobs p,json_each(p.payload,'$.merged_ids') child
+                WHERE p.kind='dm' AND p.created>=?-7200 AND child.type='text')""",(since,since))
+        for r in records:
+            start=r['received']
+            if isinstance(start,(float,int)) and 0<start<=r['created']<=r['sent_at']:
+                times.append((r['created']-start,r['sent_at']-r['created'],r['sent_at']-start))
+            if r['provider'] and r['body']:
+                styles['model_replies']+=1
+                styles['wave']+=bool('～' in r['body'] or '~' in r['body'])
+                styles['ya']+='呀' in r['body']
+            styles['echo_confirmed']+=bool(r['confirmed'])
+        result=dict(styles,samples=len(times))
+        for i,name in enumerate(('inbox','queue','total')):
+            values=sorted(t[i] for t in times)
+            for p in (50,90):
+                result[f'{name}_p{p}_s']=round(values[(len(values)*p-1)//100],1) if values else None
+        return result
+
     def dm_quality(self,since):
         """Only aggregate counts and delays, excluding merged child receipts."""
         row=self.db.execute("""SELECT COUNT(*) AS turns,
@@ -319,7 +382,7 @@ class Store:
             FROM jobs WHERE kind='dm' AND created>=? AND json_extract(payload,'$.seq') IS NOT NULL
             AND id NOT IN (SELECT child.value FROM jobs p,json_each(p.payload,'$.merged_ids') child
                 WHERE p.kind='dm' AND p.created>=?-7200 AND child.type='text')""",(since,since)).fetchone()
-        return dict(row,followups=self.reply_followups(since))
+        return dict(row,followups=self.reply_followups(since),performance=self.dm_performance(since))
 
     def reply_followups(self,since):
         """Aggregate the first inbound after a confirmed turn, never a user profile."""

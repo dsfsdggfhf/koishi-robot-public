@@ -1,0 +1,35 @@
+plugins {
+    id 'com.android.application'
+}
+
+dependencies {
+    implementation 'com.github.mwiede:jsch:0.2.26'
+}
+
+def webAssets = tasks.register('copyConsolePages', Sync) {
+    from('../..') {
+        include 'app.css', 'app.js', 'index.html', 'catalog.js', 'icon.svg', 'gallery.html', 'gallery.css', 'koishi-*.png'
+    }
+    into layout.buildDirectory.dir('console-assets/dashboard')
+}
+
+android {
+    sourceSets.main.assets.srcDir(layout.buildDirectory.dir('console-assets'))
+    namespace 'com.koishi.socialcontrol'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.koishi.socialcontrol'
+        minSdk 26
+        targetSdk 35
+        versionCode 6
+        versionName '1.5'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+tasks.named('preBuild').configure { dependsOn(webAssets) }

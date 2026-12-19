@@ -89,17 +89,21 @@ def schedule(service,now):
         if service.store.job(prefix+':opener'):continue
         index=int(hashlib.sha256((uid+year).encode()).hexdigest()[:8],16)%len(stories)
         story=stories[index];name=service.nickname(uid)
-        bodies=[OPENER.format(nickname=name)]+chunks(story['body'])
+        from . import panel
+        story_on=not panel.disabled(service.store,'birthday_story_greeting')
+        card_on=cfg.get('card_enabled',True) and panel.permits(service.store,'birthday_card')
+        opener=OPENER if story_on and card_on else '{nickname}，生日快乐！愿新的一岁里，有好多值得你期待的小事。'
+        bodies=[opener.format(nickname=name)]+(chunks(story['body']) if story_on else [])
         entries=[];previous=None
         for i,body in enumerate(bodies):
             identity=prefix+(':opener' if i==0 else ':part'+str(i))
             payload={'parent':previous,'birthday_year':year}
-            if i==0:payload['nickname_template']=OPENER
+            if i==0:payload['nickname_template']=opener
             entries.append(dict(key=identity,uid=uid,kind='birthday',day=key,body=body,priority=4,
                 payload=payload,
                 available=now.timestamp(),expires=now.replace(hour=cfg.get('end_hour',22),minute=0,second=0,microsecond=0).timestamp()))
             previous=identity
-        if cfg.get('card_enabled',True):
+        if card_on:
             entries.append(dict(key=prefix+':card',uid=uid,kind='birthday_card',day=key,priority=4,
                 payload={'parent':previous,'birthday_year':year},available=now.timestamp(),expires=entries[-1]['expires']))
         # One transaction freezes all parts and dependencies across restart.

@@ -6,6 +6,31 @@ let readOnly = false;
 let features = [];
 let activeTab = "overview";
 let toastTimer;
+const nativePanel = Boolean(window.KoishiDevice);
+let nextCall = 0;
+const waiting = new Map();
+function mobileCall(path,body=null) {
+  return new Promise((resolve,reject)=>{
+    const id=++nextCall;
+    const timeout=setTimeout(()=>{
+      waiting.delete(id);
+      reject(new Error("没有收到结果，请刷新核对，避免重复操作。"));
+    },45000);
+    waiting.set(id,{resolve,reject,timeout});
+    window.KoishiDevice.request(id,JSON.stringify({path,body}));
+  });
+}
+window.resolveConsole=(id,answer)=>{
+  const call=waiting.get(id);
+  if(!call) return;
+  clearTimeout(call.timeout);
+  waiting.delete(id);
+  try {
+    const data=JSON.parse(answer);
+    if(data.error) throw new Error(data.error);
+    call.resolve(data);
+  } catch(error) {call.reject(error);}
+};
 
 function toast(message, error = false) {
   const box = $("toast");
@@ -17,6 +42,18 @@ function toast(message, error = false) {
 }
 
 async function request(path, method = "GET", body = null) {
+  if(nativePanel) {
+    if(path==="/api/session") return {logged_in:true,csrf:"device"};
+    if(path==="/api/logout") { window.KoishiDevice.closeConsole(); return {}; }
+    if(path==="/api/sessions") return {devices:[{device_name:"当前手机",current:true,read_only:false}]};
+    if(path==="/api/logs?which=health") return mobileCall("health");
+    if(path==="/api/logs?which=supervisor") return mobileCall("supervisor");
+    if(method==="POST" && ["/api/feature","/api/setting","/api/robot"].includes(path)) {
+      if(path==="/api/setting" && !confirm("确认保存电脑端参数？重启电脑端机器人后生效。")) throw new Error("已取消");
+      return mobileCall(path.slice(5),body);
+    }
+    throw new Error("此项需在原连接方式下操作");
+  }
   const headers = {"Accept": "application/json"};
   if (body !== null) headers["Content-Type"] = "application/json";
   if (method !== "GET" && csrf) headers["X-CSRF"] = csrf;
@@ -42,7 +79,13 @@ function showDashboard() {
   $("dashboard").classList.remove("hidden");
   $("page-select").classList.remove("hidden");
   $("session-role").textContent = readOnly ? "本次登录：只读，不能修改设置或启停机器人。" : "本次登录：管理权限。登录将在12小时后过期。";
-  for (const id of ["start-bot", "restart-bot", "stop-bot", "refresh-sessions"]) $(id).disabled = readOnly;
+  for (const id of ["start-bot", "restart-bot", "stop-bot", "refresh-sessions"]) $(id).disabled = readOnly || nativePanel;
+  if(nativePanel) {
+    $("session-role").textContent="正在核对手机与服务状态";
+    $("updated-at").textContent="正在连接云端和电脑，请稍候";
+    const note=$("start-bot").closest("section")?.querySelector(".muted");
+    if(note) note.textContent="此处只控制电脑端。返回首页可单独启停云端。";
+  }
 }
 
 async function refreshSessions() {
@@ -129,9 +172,34 @@ function renderStatus(data) {
 }
 
 const FEATURE_GROUPS = window.KOISHI_CATALOG || [];
+if (nativePanel) {
+  FEATURE_GROUPS.push(
+    {page:"private",title:"私信表情包",summary:"配合私聊发送表情。",detail:"不改变用户自己的表情和拒收设置。",paths:["cloud.stickers"]},
+    {page:"greetings",title:"节日与节气",summary:"控制节日、节气问候。",detail:"按原定时段和接收偏好执行。",paths:["cloud.events"]},
+    {page:"greetings",title:"个人提醒",summary:"用户订阅的定时提醒。",detail:"仅影响之后的投递，关闭不会清除订阅。",paths:["cloud.reminders"]}
+  );
+  for(const group of FEATURE_GROUPS) {
+    if(group.paths.includes("birthday_reminder")) {
+      group.title="生日祝福总开关";
+      group.summary="关闭后生日文字、故事和贺卡都不再发送。";
+      group.detail="生日故事与生日贺卡可以单独关闭。";
+    }
+    if(group.paths.includes("interactive_chat")) {
+      group.title="电脑端互动与补查";
+      group.summary="控制电脑上的评论互动和漏消息补查，私信由云端处理。";
+    }
+    if(group.paths.includes("interactive_chat.private_messages"))
+      group.detail="关闭日常回复后仍处理拒收请求。识图和表情需要日常私信开启。";
+  }
+  $("logout").textContent="返回运行控制";
+  $("refresh-sessions").hidden=true;
+  $("session-role").nextElementSibling.textContent="此设备通过独立密钥连接。网页配对码和网页会话不在这里管理。";
+  document.querySelector(".gallery-link").removeAttribute("target");
+}
 const FEATURE_PAGES = new Set(["private", "comments", "greetings", "birthdays", "content", "station", "persona", "knowledge", "learning", "media", "recognition", "safety", "health"]);
 
 function renderFeatures() {
+  $("feature-search").placeholder="搜索 "+features.length+" 个功能开关";
   const query = $("feature-search").value.trim().toLowerCase();
   $("feature-count").textContent = `${features.length} 项 · ${FEATURE_GROUPS.length} 组`;
   const byPath = new Map(features.map(item => [item.path, item]));
@@ -163,10 +231,10 @@ function renderFeatures() {
         const info = document.createElement("span");
         const label = document.createElement("span");
         label.className = "feature-label";
-        label.textContent = item.label;
+        label.textContent = nativePanel ? (item.side==="cloud" ? "云端 · " : "电脑 · ")+item.label : item.label;
         const path = document.createElement("span");
         path.className = "feature-path";
-        path.textContent = item.path;
+        path.textContent = nativePanel ? (item.side==="cloud" ? "云端 · 后续任务生效" : "电脑端 · 保存后重启机器人") : item.path;
         info.append(label, path);
         const checkbox = document.createElement("input");
         checkbox.type = "checkbox";
@@ -175,12 +243,15 @@ function renderFeatures() {
         checkbox.setAttribute("aria-label", `${item.label} 开关`);
         checkbox.addEventListener("change", async () => {
           const intended = checkbox.checked;
+          if(nativePanel && !confirm('确认'+(intended?'开启':'关闭')+'「'+item.label+'」？\n'+path.textContent)) {
+            checkbox.checked=!intended; return;
+          }
           checkbox.disabled = true;
           try {
             const result = await request("/api/feature", "POST", {path:item.path, enabled:intended});
             item.enabled = intended;
             toast(result.message);
-            $("restart-note").classList.remove("hidden");
+            if(result.restart_required !== false) $("restart-note").classList.remove("hidden");
           } catch (error) { checkbox.checked = !intended; toast(error.message, true); }
           finally { checkbox.disabled = false; }
         });
@@ -201,7 +272,7 @@ function renderSettings(data) {
   const title = document.createElement("strong");
   title.textContent = "预演模式";
   const sub = document.createElement("small");
-  sub.textContent = "开启后先预演，不实际执行机器人动作";
+  sub.textContent = "开启后电脑端仅预演，云端运行状态不受影响";
   info.append(title, sub);
   const toggle = document.createElement("input");
   toggle.type = "checkbox";
@@ -244,15 +315,52 @@ function renderSettings(data) {
 }
 
 async function refresh() {
-  if (!csrf) return;
+  if (!csrf || $("refresh").disabled) return;
   $("refresh").disabled = true;
   try {
+    if(nativePanel) {
+      const data=await mobileCall("snapshot");
+      features=data.features || [];
+      $("feature-search").disabled=false;
+      renderFeatures();
+      const offline=!!data.offline;
+      const cloudState={running:"运行中",stopped:"已暂停",partial:"需检查"}[data.cloud?.state]||"状态未知";
+      $("session-role").textContent="本机授权管理 · 云端"+cloudState;
+      $("restart-note").textContent="电脑配置已保存。重启电脑端机器人后生效。";
+      for(const id of ["start-bot","restart-bot","stop-bot","log-health","log-supervisor"]) $(id).disabled=offline;
+      if(offline) {
+        $("overall-state").textContent="电脑未连接";
+        $("state-light").className="state-light stopped";
+        $("updated-at").textContent="云端"+cloudState+" · 仅显示云端开关";
+        $("dry-run-row")?.replaceChildren();
+        $("limit-settings").replaceChildren();
+        $("tab-settings").querySelectorAll("input").forEach(el=>el.disabled=true);
+        $("tab-overview").querySelectorAll("article,section").forEach(el=>el.hidden=true);
+        $("alerts").textContent="电脑未连接，云端开关仍可管理。";
+        $("alerts").classList.remove("hidden");
+      } else {
+        $("tab-overview").querySelectorAll("article,section").forEach(el=>el.hidden=false);
+        renderStatus(data.status);
+        renderSettings(data.settings);
+        $("updated-at").textContent="云端"+cloudState+" · "+features.length+" 个开关";
+      }
+      return;
+    }
     const [status, featureData, settings] = await Promise.all([request("/api/status"), request("/api/features"), request("/api/settings")]);
     renderStatus(status);
     features = featureData.features || [];
     renderFeatures();
     renderSettings(settings);
-  } catch (error) { toast(error.message, true); }
+  } catch (error) {
+    if(nativePanel) {
+      $("overall-state").textContent="连接待确认";
+      $("updated-at").textContent=error.message;
+      $("state-light").className="state-light";
+      document.querySelectorAll("#dashboard input:not([type=search])").forEach(el=>el.disabled=true);
+      for(const id of ["start-bot","restart-bot","stop-bot"]) $(id).disabled=true;
+    }
+    toast(error.message, true);
+  }
   finally { $("refresh").disabled = false; }
 }
 
@@ -332,7 +440,7 @@ $("logout").addEventListener("click", async () => {
 $("refresh-sessions").addEventListener("click", refreshSessions);
 for (const [id, action, label] of [["start-bot","start","启动"],["restart-bot","restart","重启"],["stop-bot","stop","停止"]]) {
   $(id).addEventListener("click", async () => {
-    if (!confirm(`确定${label}社交机器人吗？`)) return;
+    if (!confirm(`确定${label}电脑端社交机器人吗？`)) return;
     const button = $(id); button.disabled = true;
     try { const result = await request("/api/robot", "POST", {action}); toast(result.message); await refresh(); }
     catch (error) { toast(error.message, true); }
@@ -347,9 +455,90 @@ async function loadLog(which) {
 }
 $("log-supervisor").addEventListener("click", () => loadLog("supervisor"));
 $("log-health").addEventListener("click", () => loadLog("health"));
-setInterval(() => { if (!document.hidden && csrf) refresh(); }, 30000);
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
-request("/api/session").then(result => {
+if (!nativePanel) setInterval(() => { if (!document.hidden && csrf) refresh(); }, 30000);
+if (!nativePanel && "serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+function openActivity(standalone=false) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "interaction-feed";
+  function add(parent, tag, text, className="") {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    el.textContent = text;
+    parent.append(el);
+    return el;
+  }
+  const head = add(dialog, "header", "");
+  const bar = add(head, "div", "", "feed-row");
+  const back = add(bar, "button", "返回");
+  add(bar, "h2", "最近评论与回复");
+  const refreshButton = add(bar, "button", "刷新");
+  const filters = add(head, "div", "", "feed-row");
+  const status = add(dialog, "p", "正在读取电脑端的公开互动…", "feed-note");
+  const list = add(dialog, "section", "");
+  let rows = [], mode = "all";
+  const labels = {comment:"视频评论", reply:"评论区回复", dynamic:"动态回复", mention:"@ 回复"};
+  function show() {
+    const selected = rows.filter(row => mode==="all" || (mode==="comment") === (row.kind==="comment"));
+    list.replaceChildren();
+    for (const row of selected) {
+      const item = add(list, "article", "");
+      const meta = add(item, "div", "", "feed-row");
+      add(meta, "strong", labels[row.kind] || "公开互动");
+      add(meta, "time", row.time.slice(5,16).replace("T"," "));
+      if (row.title) add(item, "h3", row.title);
+      if (row.original) add(item, "blockquote", row.original);
+      if (row.kind !== "comment") add(item, "small", row.excerpt ? "恋恋的回复 · 节选" : "恋恋的回复");
+      add(item, "p", row.text);
+    }
+    status.textContent = selected.length ? "最近 " + selected.length + " 条 · 北京时间 · 仅展示可核对的公开互动"
+      : "此分类暂时没有可核对的公开互动。";
+  }
+  for (const [name, label] of [["all","全部"],["comment","主动评论"],["replies","回复"]]) {
+    const btn = add(filters, "button", label);
+    btn.setAttribute("aria-pressed", String(mode===name));
+    btn.onclick = () => {
+      mode=name;
+      for (const b of filters.children) b.setAttribute("aria-pressed", String(b===btn));
+      show();
+      dialog.scrollTop=0;
+    };
+  }
+  async function load() {
+    refreshButton.disabled = true;
+    for (const b of filters.children) b.disabled=true;
+    status.textContent="正在读取电脑端的公开互动…";
+    rows=[];
+    list.replaceChildren();
+    try {
+      const data = await mobileCall("comments");
+      rows = data.items || [];
+      show();
+    } catch(error) {
+      status.textContent = error.message;
+    } finally {
+      refreshButton.disabled=false;
+      for (const b of filters.children) b.disabled=!rows.length;
+    }
+  }
+  back.onclick=()=>dialog.close();
+  dialog.onclose=()=>{
+    dialog.remove();
+    if(standalone) window.KoishiDevice.closeConsole();
+  };
+  refreshButton.onclick=load;
+  document.body.append(dialog);
+  dialog.showModal();
+  load();
+}
+if (nativePanel) {
+  const recentButton = document.createElement("button");
+  recentButton.textContent="最近评论与回复  ›";
+  recentButton.className="feed-open";
+  recentButton.onclick=()=>openActivity();
+  $("tab-comments").prepend(recentButton);
+}
+if (nativePanel && location.hash==="#comments") openActivity(true);
+else request("/api/session").then(result => {
   if (result.logged_in) { csrf = result.csrf; readOnly = Boolean(result.read_only); showDashboard(); refresh(); refreshSessions(); }
   else showLogin();
 }).catch(error => { showLogin(); toast(error.message, true); });

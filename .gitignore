@@ -26,3 +26,16 @@ pairing_verifier.json
 cookies*.txt
 watched*.json
 smtp.json
+*.keystore
+*.jks
+*.aab
+*.apk
+console-server.json
+control-device.pub
+endpoint.json
+link_key
+link_key.pub
+known_hosts
+.gradle/
+local.properties
+手机控制台/Android安装包工程/**/build/
