@@ -30,7 +30,7 @@ from .constants import *
 from .role_identity import (parse_frame_roles, additional_roles, make_identity,
     identity_context, apply_identity, output_role_conflict, role_candidate_metadata, verification_images,
     role_policy, local_frame_candidates, cached_identity)
-from .role_names import canonical_role, role_alias_map
+from .role_names import canonical_role, role_alias_map, single_image_wd_alias_map
 
 
 # 上游限流/过载类错误：命中时放慢重试、兜底不重复打 premium（下轮自然重试该视频）。
@@ -267,7 +267,7 @@ class MediaAnalyzer:
                 return ""
             hits = tagger.predict(path, topk=3)
         threshold = max(0.90, float(self.config.get("wd_min_score", .6)))
-        aliases = role_alias_map(self.character_recognizer.aliases())
+        aliases = single_image_wd_alias_map(self.character_recognizer.aliases())
         candidates = local_frame_candidates(hits, aliases, threshold)
         if not candidates or candidates[0]["reason"] != "counted_primary":
             return ""

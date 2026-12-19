@@ -4,10 +4,35 @@ from unittest.mock import Mock, patch
 
 from bili_social_bot.character_recognition import vision_reference
 from bili_social_bot.media import MediaAnalyzer
-from bili_social_bot.role_names import canonical_role, role_alias_map
+from bili_social_bot.role_names import canonical_role, role_alias_map, single_image_wd_alias_map
 
 
 class RoleLibraryTests(unittest.TestCase):
+    def test_extra_wd_labels_are_scoped_to_images(self):
+        extra = single_image_wd_alias_map({})
+        ordinary = role_alias_map({})
+        for tag, expected in (
+            ('horikawa_raiko', '堀川雷鼓'), ('haniyasushin_keiki', '埴安神袿姬'),
+            ('tenkyuu_chimata', '天弓千亦'), ('ushizaki_urumi', '牛崎润美'),
+            ('merlin_prismriver', '梅露兰·普莉兹姆利巴'),
+            ('lyrica_prismriver', '莉莉卡·普莉兹姆利巴'),
+            ('lunasa_prismriver', '露娜萨·普莉兹姆利巴'),
+            ('watatsuki_no_toyohime', '绵月丰姬'), ('watatsuki_no_yorihime', '绵月依姬'),
+            ('seiran_(touhou)', '清兰'), ('reisen_(touhou_bougetsushou)', '铃仙二号'),
+            ('chen', '橙'), ('unzan', '云山'), ('kisume', '琪斯美'),
+            ('matara_okina', '摩多罗隐岐奈'), ('kudamaki_tsukasa', '菅牧典'),
+            ('eternity_larva', '爱塔妮缇拉尔瓦'), ('goutokuji_mike', '豪德寺三花'),
+        ):
+            with self.subTest(tag=tag):
+                self.assertEqual(canonical_role(tag, extra), expected)
+                self.assertFalse(canonical_role(tag + '_cosplay', extra))
+        self.assertNotEqual(canonical_role('reisen', extra), '铃仙二号')
+        self.assertEqual(canonical_role('reisen_udongein_inaba', extra), '铃仙·优昙华院·因幡')
+        self.assertFalse(canonical_role('chen', ordinary))
+        configured = {'其他角色': ['horikawa_raiko']}
+        self.assertFalse(canonical_role('horikawa_raiko', single_image_wd_alias_map(configured)))
+        self.assertEqual(configured, {'其他角色': ['horikawa_raiko']})
+
     def test_exact_wd_names(self):
         aliases = role_alias_map({})
         for tag, name in (("kicchou_yachie", "吉吊八千慧"), ("yatadera_narumi", "矢田寺成美"),
@@ -36,6 +61,9 @@ class RoleLibraryTests(unittest.TestCase):
                 ([("yatadera_narumi", .97), ("other", .02)], "矢田寺成美"),
                 ([("yatadera_narumi", .89)], ""),
                 ([("wakasagihime", .96), ("other", .55)], ""),
+                ([("horikawa_raiko", .97)], "堀川雷鼓"),
+                ([("horikawa_raiko", .89)], ""),
+                ([("horikawa_raiko", .98), ("kisume", .4)], ""),
                 ([("unknown", .98)], ""), ([], ""),
             ]:
                 wd.predict.return_value = hits

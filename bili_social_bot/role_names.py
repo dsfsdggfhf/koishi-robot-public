@@ -70,6 +70,38 @@ def role_alias_map(aliases: dict) -> dict[str, str]:
     return {key: next(iter(names)) for key, names in candidates.items() if key and len(names) == 1}
 
 
+# Extra labels for WD single-image classification. Keep them out of prose,
+# video evidence and free-form aliases (notably "chen" and "reisen").
+_WD_IMAGE_LABELS = {
+    'chen': '橙',
+    'eternity_larva': '爱塔妮缇拉尔瓦',
+    'goutokuji_mike': '豪德寺三花',
+    'haniyasushin_keiki': '埴安神袿姬',
+    'horikawa_raiko': '堀川雷鼓',
+    'kisume': '琪斯美',
+    'kudamaki_tsukasa': '菅牧典',
+    'lunasa_prismriver': '露娜萨·普莉兹姆利巴',
+    'lyrica_prismriver': '莉莉卡·普莉兹姆利巴',
+    'matara_okina': '摩多罗隐岐奈',
+    'merlin_prismriver': '梅露兰·普莉兹姆利巴',
+    'reisen_(touhou_bougetsushou)': '铃仙二号',
+    'seiran_(touhou)': '清兰',
+    'tenkyuu_chimata': '天弓千亦',
+    'unzan': '云山',
+    'ushizaki_urumi': '牛崎润美',
+    'watatsuki_no_toyohime': '绵月丰姬',
+    'watatsuki_no_yorihime': '绵月依姬',
+}
+
+
+def single_image_wd_alias_map(aliases: dict) -> dict[str, str]:
+    """Honor the existing ambiguity rule when adding WD-specific labels."""
+    groups = {name: list(values) for name, values in aliases.items()}
+    for tag, name in _WD_IMAGE_LABELS.items():
+        groups.setdefault(name, []).append(tag)
+    return role_alias_map(groups)
+
+
 def canonical_role(label: str, aliases: dict[str, str]) -> str:
     name = str(label or '').strip().strip('*「」『』【】`')
     name = re.sub(r'^(?:角色名|角色)\s*[:：]\s*', '', name)
