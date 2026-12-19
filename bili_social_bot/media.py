@@ -531,6 +531,7 @@ class MediaAnalyzer:
                     analysis.notes.append(f"分段抽帧失败，回退完整下载：{exc}")
                     self.logger(f"分段抽帧失败 {item.bvid}：{exc}", "WARN")
 
+        short_speech = ""
         # 音频转写：独立下载音频流，不依赖完整视频下载。
         if cfg.get("transcribe_audio", False):
             try:
@@ -556,8 +557,9 @@ class MediaAnalyzer:
                 if stripped and len(stripped) < int(cfg.get("asr_min_meaningful_chars", 6) or 6):
                     # 纯音乐/BGM/游戏演奏常被 whisper 听成几个字甚至乱码（如 2 字杂音）；
                     # 当作无人声处理：既避免垃圾转写混进证据，也让后面的 ACRCloud 指纹补曲名。
-                    analysis.notes.append(f"音频转写过短({len(stripped)}字)，疑似无有效人声，已忽略")
-                    self.logger(f"音频转写过短，忽略 {item.bvid}：{stripped[:30]!r}", "WARN")
+                    short_speech = stripped
+                    analysis.notes.append(f"音频转写过短({len(stripped)}字)，未复核前忽略")
+                    self.logger(f"音频转写过短，等待读字核对 {item.bvid}（{len(stripped)}字）", "WARN")
                     analysis.audio_text = ""
                 if analysis.audio_text:
                     self.logger(f"音频转写完成：{item.bvid}，{len(analysis.audio_text)} 字")
@@ -874,6 +876,10 @@ class MediaAnalyzer:
             analysis.screen_lines = await asyncio.to_thread(frame_ocr.read_screen, analysis, self.cache_dir)
             if analysis.screen_lines:
                 analysis.notes.append(f"本地读字复核覆盖 {len(analysis.screen_lines)} 张画面")
+                confirmed = video_insight.corroborated_speech(short_speech, analysis)
+                if confirmed:
+                    analysis.audio_text = confirmed
+                    analysis.notes.append("短转写与多张画面一致，仅保留文字，不判断说话人")
 
         ai_throttle = False  # 本视频 AI 生成是否遇到上游限流/过载（抑制重复付费调用）
         budgets = _quality_budgets(cfg)
@@ -889,12 +895,12 @@ class MediaAnalyzer:
                 cfg["comment_max_length"] = ev.limit
                 recent = video_quality.style_hint(rule.get("_recent_comment_marks",()))
                 recent += video_insight.direction(analysis,rule)
-                if rule.get("_short_rhythm") and ev.topic in ("comedy", "game", "other"):
+                if rule.get("_short_rhythm") and ev.limit <= 120:
                     recent += "评论区常用短句，适合时直接接一句。具体提问和详细邀请优先。"
                 cfg["comment_style"] = recent + ev.instruction() + str(cfg.get("comment_style") or "")
         gen_budget = int(budgets.get("max_tokens") or 620)
         if want_comment and ev.limit >= 420:
-            gen_budget = max(gen_budget, int(ev.limit * 1.8))
+            gen_budget = max(gen_budget, min(2200, int(ev.limit * 3.2)))
         compact_evidence = _compact_evidence(
             analysis,
             metadata_chars=budgets["metadata"],
@@ -978,7 +984,7 @@ class MediaAnalyzer:
                         # 多模态已产出评论时不再重复生成（避免浪费额度）
                         want_comment=want_comment and not analysis.comment_draft,
                         want_share_reason=_inline_share,
-                        comment_style=str(cfg.get("comment_style") or "自然、简短、真诚，像认真看过后的普通评论"),
+                        comment_style=str(cfg.get("comment_style") or "自然、具体、真诚，像认真看过后的普通评论"),
                         share_reason_style=str(cfg.get("share_reason_style") or "简洁、客观地说明为什么值得看"),
                         comment_max_len=_eff_comment_len,
                         persona_prompt=pp,
@@ -996,7 +1002,7 @@ class MediaAnalyzer:
                         analysis.comment_draft = await self.ai.generate_comment(
                             item.title,
                             compact_evidence,
-                            style=str(cfg.get("comment_style") or "自然、简短、真诚，像认真看过后的普通评论"),
+                            style=str(cfg.get("comment_style") or "自然、具体、真诚，像认真看过后的普通评论"),
                             max_len=_eff_comment_len,
                             persona_prompt=pp,
                             knowledge_text=kt,
@@ -1034,7 +1040,7 @@ class MediaAnalyzer:
                             want_summary=_inline_summary,
                             want_comment=want_comment and not analysis.comment_draft,
                             want_share_reason=_inline_share,
-                            comment_style=str(cfg.get("comment_style") or "自然、简短、真诚，像认真看过后的普通评论"),
+                            comment_style=str(cfg.get("comment_style") or "自然、具体、真诚，像认真看过后的普通评论"),
                             share_reason_style=str(cfg.get("share_reason_style") or "简洁、客观地说明为什么值得看"),
                             comment_max_len=_eff_comment_len,
                             persona_prompt=pp,
@@ -1049,7 +1055,7 @@ class MediaAnalyzer:
                         analysis.comment_draft = await self.ai.generate_comment(
                             item.title,
                             compact_evidence,
-                            style=str(cfg.get("comment_style") or "自然、简短、真诚，像认真看过后的普通评论"),
+                            style=str(cfg.get("comment_style") or "自然、具体、真诚，像认真看过后的普通评论"),
                             max_len=_eff_comment_len,
                             persona_prompt=pp,
                             knowledge_text=kt,

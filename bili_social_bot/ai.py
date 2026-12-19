@@ -204,7 +204,7 @@ def _pick_evenly_spaced_items(items: list[Any], limit: int) -> list[Any]:
 COMMENT_POINT_GUIDANCE = (
     "【看点纪律】先判断这条视频是什么类型（游戏实况/教程或技术展示/整活/手书或动画/音乐/剧情等），"
     "主观点必须选该类真正的看点：游戏→操作/难度/机制/版本内容；教程或技术→讲清楚的做法/用途/可复现的亮点；"
-    "整活→顺着笑点接一句；手书/动画/音乐/剧情→只说让你停一下的那个细节。"
+    "整活→顺着笑点接一句；手书/动画/音乐/剧情→从让你停下来的细节聊起，有呼应就继续聊它带来的变化。"
     "把自己当成坐在评论区里的恋恋。偏爱小机关和出乎意料的动作，可以好奇、惋惜、偷乐，也可以有不同看法。"
     "只在有依据时说，不虚构亲身经历。直接接梗或表达偏好都行，别每次都先复述一遍再解释为什么好。"
     "禁止把观看过程写成文章骨架：全文最多出现 1 次‘先/然后/最后/开头/后半段’这类词，"
@@ -222,8 +222,16 @@ COMMENT_POINT_GUIDANCE = (
 def _comment_length_guidance(max_len: int) -> str:
     """The limit is based on actual evidence, not a quota to fill."""
     n=int(max_len or 120)
-    return (f"最长{n}字。能用一句说清就停，别为了篇幅再找第二个看点。"
-            "想聊的地方真有联系、或者有人要细说时，才展开。没有可靠细节就留空。")
+    if n >= 500:
+        body = ("素材充分时写一条400～500字的长评。围绕最想聊的一件事，"
+                "把两三处有联系的具体细节讲透，聊聊哪里改变了你的期待、为什么偏爱那个处理。"
+                "每种感受都要有具体依据，少用总结句。")
+    elif n >= 160:
+        body = (f"有细节可以展开时，写到{n*3//5}～{n*9//10}字左右。"
+                "从有意思的动作或一句话切入，把它和能对上的变化、自己的感受连起来。")
+    else:
+        body = "只有一个笑点或一处细节时，接住就好。"
+    return (f"最长{n}字。{body}线索不够就写短，别重复、脑补或凑字数。没有可靠细节就留空。")
 
 
 # 输入消息总字符预算：防止 persona/知识库/记忆/上下文叠加后超过模型上下文窗口
@@ -1515,7 +1523,7 @@ class AIClient:
         want_summary: bool = True,
         want_comment: bool = False,
         want_share_reason: bool = False,
-        comment_style: str = "自然、简短、真诚",
+        comment_style: str = "自然、具体、真诚",
         share_reason_style: str = "简洁说明为什么值得看",
         comment_max_len: int = 120,
         persona_prompt: str = "",
@@ -1535,10 +1543,10 @@ class AIClient:
             "你是谨慎的视频内容分析助手和B站评论草稿助手。"
             "只能基于证据写，不要编造，不要营销，不要引流。"
             "不要使用markdown：不要用星号、井号、下划线等任何标记符号，直接输出纯文本。"
-            "没有【画面】证据时不要假装看过画面。"
-            "证据里有【画面】【字幕】【音频】时，把它们按时间线融合成连贯的观看体验来理解，别分开罗列。"
+            "缺少画面观察时不要假装看过画面。"
+            "画面、字幕与转写有同一时间的依据时才联系起来，别把不同片段拼成一件事。"
             "字幕/音频/画面文字可能是外语，看懂后翻成中文理解，评论用中文写。"
-            "从能核对的操作、物件、台词里挑一个有趣的地方，不复述分析报告。"
+            "从能核对的操作、物件、台词聊起，挑出其中的联系，不复述分析报告。"
             "像真人看完后在聊天，可联系东方角色/设定/梗但别硬套。"
             + PUBLIC_COMMENT_SAFETY_GUIDANCE
             + DAILY_INTERACTION_STYLE + COMMENT_POINT_GUIDANCE +
@@ -1549,7 +1557,7 @@ class AIClient:
             system += "\n" + persona_prompt
         if want_comment:
             system += ("\n注意：你现在写的是B站公开视频评论（不是私信闲聊）。"
-                       "按实际素材写一两处细节，篇幅是上限，不凑字数。")
+                       "按下文篇幅和实际素材展开，细节要能核对。")
         tasks = []
         if want_summary:
             tasks.append("summary: 100字以内概括视频讲什么和主要看点")
@@ -1574,26 +1582,26 @@ class AIClient:
         if want_summary:
             out["summary"] = _single_text(str(data.get("summary") or ""), 120)
         if want_comment:
-            out["comment"] = _single_text(str(data.get("comment") or ""), comment_max_len)
+            out["comment"] = _comment_text(str(data.get("comment") or ""), comment_max_len)
         if want_share_reason:
             out["share_reason"] = _single_text(str(data.get("share_reason") or ""), 90)
         return {k: v for k, v in out.items() if v}
 
-    async def generate_comment(self, title: str, evidence: str, style: str = "自然、简短、真诚", max_len: int = 120, persona_prompt: str = "", knowledge_text: str = "", use_premium: bool = True) -> str:
+    async def generate_comment(self, title: str, evidence: str, style: str = "自然、具体、真诚", max_len: int = 120, persona_prompt: str = "", knowledge_text: str = "", use_premium: bool = True) -> str:
         set_purpose("comment_gen")  # 成本归因标签
         if not evidence.strip():
             return ""
-        system = "你帮用户写 B站评论草稿。必须基于证据，不要营销、不要引流；没有【画面】证据时不要假装看过画面/动作/镜头，只能基于标题、简介、字幕、音频或视觉描述。不要出现AI辅助、AI生成、机器人等自我标识字样。不要使用markdown：不要用星号、井号、下划线等任何标记符号，直接输出纯文本。选一个能核对的细节，写你对此的反应。角色名仅限已确认的身份，不确定就只写物件、操作或场景变化。注意：字幕、音频转写、画面文字可能是英文或其他外语，请先看懂并翻译成中文理解，再用中文写评论（可以在评论中自然提及看懂的外语内容）。" + PUBLIC_COMMENT_SAFETY_GUIDANCE + DAILY_INTERACTION_STYLE + COMMENT_POINT_GUIDANCE + "只输出评论正文。"
+        system = "你帮用户写 B站评论草稿。必须基于证据，不要营销、不要引流；缺少画面观察时不要假装看过画面/动作/镜头，只能基于标题、简介、字幕、音频或视觉描述。不要出现AI辅助、AI生成、机器人等自我标识字样。不要使用markdown：不要用星号、井号、下划线等任何标记符号，直接输出纯文本。从能核对的细节写起，聊有联系的变化和自己的反应。角色名仅限已确认的身份，不确定就只写物件、操作或场景变化。注意：字幕、音频转写、画面文字可能是英文或其他外语，请先看懂并翻译成中文理解，再用中文写评论（可以在评论中自然提及看懂的外语内容）。" + PUBLIC_COMMENT_SAFETY_GUIDANCE + DAILY_INTERACTION_STYLE + COMMENT_POINT_GUIDANCE + "只输出评论正文。"
         if persona_prompt:
             system += "\n" + persona_prompt
             system += ("\n注意：你现在写的是B站公开视频评论（不是私信闲聊）。"
-                       "按实际素材写一两处细节，篇幅是上限，不凑字数。")
+                       "按下文篇幅和实际素材展开，细节要能核对。")
         user = f"标题：{title}\n证据：\n{evidence[:EVIDENCE_MAX_CHARS]}"
         if knowledge_text:
             user += f"\n\n可参考的东方Project/角色知识：\n{knowledge_text[:KNOWLEDGE_CHARS_FULL]}"
         user += f"\n\n风格：{style}\n{_comment_length_guidance(max_len)}。"
         # gpt-5.x 是推理模型：max_tokens 包含思维链，900 封顶会被思考部分吃掉，
-        # 长评论（550~700字目标）写不完就截断。长目标时放大到 ~3.2 倍（封顶2200）。
+        # 长评需留出正文与推理余量，仍受总预算限制。
         _ml = max(0, int(max_len or 0))
         _tok = min(900, int(_ml * 1.8)) if _ml < 420 else min(2200, max(1200, int(_ml * 3.2)))
         raw = await self.chat_for_step([
@@ -1605,7 +1613,7 @@ class AIClient:
             use_premium=use_premium,
             video_text=True,
             fallback="flagship")
-        return _single_text(raw, max_len)
+        return _comment_text(raw, max_len)
 
     async def generate_share_reason(self, title: str, evidence: str, style: str = "简洁说明为什么值得看", persona_prompt: str = "", knowledge_text: str = "", use_premium: bool = True, *, cheap: bool = False) -> str:
         set_purpose("share_reason")  # 成本归因标签
@@ -2236,7 +2244,7 @@ class AIClient:
                     f"- {PUBLIC_COMMENT_SAFETY_GUIDANCE}\n"
                     f"- {_comment_length_guidance(comment_max_len)}\n"
                     "- 不要使用markdown：不要用星号、井号、下划线等任何标记符号，直接输出纯文本\n"
-                    "- 像跟朋友聊起一处看点，具体、有趣，不套用固定感叹词开场\n"
+                    "- 像跟朋友聊起喜欢的地方，具体、有趣，不套用固定感叹词开场\n"
                     "- 不要机械列举要点，不要用'首先/其次/最后'这类结构，不要写'氛围感拉满/太顶了'这种空洞网络词堆砌\n"
                     "- 不要营销、不要引流、不要出现AI辅助/AI生成等字样\n"
                     "- 只输出评论正文，不要任何解释或前后缀"
@@ -2285,7 +2293,7 @@ class AIClient:
         except (asyncio.TimeoutError, Exception):
             # 多模态失败/超时（额度/网络等）→ 返回空，调用方回退到文本流程
             return ""
-        comment = _single_text(raw, comment_max_len)
+        comment = _comment_text(raw, comment_max_len)
         return comment
 
     async def polish_comment_cheap(self, draft: str, title: str, *, max_len: int = 220) -> str:
@@ -2327,7 +2335,7 @@ class AIClient:
                 ),
                 timeout=45,
             )
-            out = _single_text(raw, max_len)
+            out = _comment_text(raw, max_len)
             return out or draft
         except Exception:
             return draft
@@ -2409,12 +2417,26 @@ def clean_reply_text(text: str) -> str:
     return t
 
 
-def _single_text(text: str, max_len: int) -> str:
+def _comment_text(text: str, max_len: int) -> str:
+    """Avoid turning a cut quote, number or half-sentence into a claim."""
+    from .scene_checks import sentences
+    text = _single_text(text, None)
+    if len(text) <= max_len:
+        return text
+    end = 0
+    for sentence in sentences(text):
+        if end + len(sentence) > max_len:
+            break
+        end += len(sentence)
+    return text[:end].strip()
+
+
+def _single_text(text: str, max_len: int | None) -> str:
     text = clean_reply_text(text)
     text = " ".join(str(text or "").strip().split())
     for prefix in ("评论：", "评论:", "推荐理由：", "推荐理由:"):
         if text.startswith(prefix):
             text = text[len(prefix):].strip()
-    if len(text) > max_len:
+    if max_len is not None and len(text) > max_len:
         text = text[:max_len].rstrip("，。,. ") + "。"
     return text

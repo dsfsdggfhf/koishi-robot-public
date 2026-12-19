@@ -290,6 +290,30 @@ def _speaker_issue(text,analysis,focused):
     return ''
 
 
+def _impersonal_action(who, action, obj, views):
+    """A door opening or a pronoun + location isn't a named actor.
+
+    Only accept a matching observation within a single affirmative clause.
+    Never treat an arbitrary prefix or a location alone as a supported actor.
+    """
+    door = re.fullmatch(r'(?:等|待)?((?:木|铁|大|房|窗|玻璃)?门|窗户)', who)
+    place = re.fullmatch(r'(?:我?看见|看到)?[它他她]在([\u4e00-\u9fff]{1,4}?)(底下|下面|下|旁边|旁|里面|里|上面|上)', who)
+    if door and action in ('推开','打开'):
+        noun = re.escape(door[1])
+        evidence = rf'(?:{action}了?{noun}|{noun}被?{action})'
+    elif place and obj:
+        verb = r'抱[着住]' if action in ('抱着','抱住') else action
+        side = next(part for part in ('上','下','里','旁') if part in place[2])
+        position = r'底?下' if side == '下' else side
+        evidence = re.escape(place[1]) + position + r'.{0,8}' + verb + r'了?' + re.escape(obj)
+    else:
+        return False
+    return any(not _NOT_FACT.search(clause) and not _UNRELIABLE.search(clause)
+               and not re.search(r'没|不|未', clause)
+               and re.search(evidence, clause)
+               for source in views for clause in re.split(r'[，,。！？；;\n|]', source[:20000]))
+
+
 def _actor_claims(text, analysis, focused):
     identity = getattr(analysis, 'role_identity', {}) or {}
     confirmed = set(identity.get('confirmed', ()))
@@ -297,6 +321,11 @@ def _actor_claims(text, analysis, focused):
     views = ((getattr(analysis,'focus_vision',''),) if focused else
              (getattr(analysis,'vision_text',''), getattr(analysis,'premium_vision_text','')))
     words = _local_words(analysis,focused)
+    # A viewpoint prefix followed by a location can otherwise push a name
+    # outside the actor matcher or hide it behind the location.
+    text = re.sub(r'(^|[，,。！!？?；;：:\n])(?:我?看见|我?看到)([\u4e00-\u9fff]{2,6}?)'
+                  r'在[\u4e00-\u9fff]{1,4}?(?:底下|下面|下|旁边|旁|里面|里|上面|上)(?=' + _ACTION + ')',
+                  r'\1\2', text)
     for match in _ACTOR.finditer(text):
         who, action = match.groups()
         obj = _held_object(text[match.end():]) if action in _HOLD else ''
@@ -304,6 +333,8 @@ def _actor_claims(text, analysis, focused):
         options = [(alias, label) for label, aliases in groups.items() for alias in aliases
                    if len(alias) >= 2 and who.endswith(alias)]
         alias, label = max(options, key=lambda p:len(p[0]), default=(who, who))
+        if not options and who not in confirmed and _impersonal_action(who, action, obj, views):
+            continue
         if not options and (_GENERIC.search(who) or re.search(
                 r'冲出去|跑过去|冲上去|跟着|飞起来|顺势|转身|起身|随即|顺手|赶紧|扑过来|圆球|光球|^我[也还就才]?$',who)):
             continue
@@ -369,17 +400,62 @@ def context_issue(text, analysis, *, question='', focused=False):
     return ''
 
 
-def observations(source, analysis, limit):
-    """Keep adjacent setup/payoff lines together. Do not manufacture a sequence."""
-    lines = []
+# Distinct visible changes. Frame numbers, colours, labels and model commentary
+# don't establish motion, and isolated cut words don't qualify a clip either.
+_CHANGE = re.compile(_ACTIONABLE.pattern + r'|躲开|绕过|避开|掠过|穿过|落下|掉下|'
+                     r'打翻|飞出|转头|冲出|合上|撞上|散开|展开|收拢|聚拢|'
+                     r'旋转|扩散|炸开|消失|变成|挡住|翻开|熄灭|点亮|弯腰|抬头|退后|'
+                     r'奔跑|燃起|拉开|横扫|躲避|冲刺|跃起|扫过|滑动|滑向|升起|变为|'
+                     r'回旋|汇成|散落|弹开|铺开|聚集|抬起|俯身|松开|攥紧|抱起|放下|'
+                     r'推开|摊开|递到|伸出|跳下|亮起|闭上|转过|飘落|转动|张开|切成')
+_UNRELIABLE = re.compile(r'角色识别|角色投票|高精度|置信度|参考图|候选|推测|不能确定|'
+                         r'不清楚|难以|无法|不敢|好像|仿佛|像是|大概|不一定|也可能|请勿|禁止|不要|未确认')
+
+
+def _observed_lines(source, analysis, *, changes_only=False):
     for line in re.split(r'(?<=[。！？])|\n+', source[:20000]):
         line = line.strip(' *-#\t')
         line = re.sub(r'^(?:第\s*\d+\s*帧|frame_\d+\.jpg|S\d+-\d+)\s*[:：]\s*', '', line, flags=re.I)
         if not line or re.match(r'^【(?:角色识别|角色投票|高精度角色复核)',line):
             continue
-        if visual_issue(line, analysis):
+        if changes_only and not _change(line):
             continue
-        lines.append(line)
+        if not visual_issue(line, analysis):
+            yield line
+
+
+def _change(line):
+    if not (10 <= len(line) <= 220) or _NOT_FACT.search(line) or _UNRELIABLE.search(line):
+        return ''
+    match = _CHANGE.search(_QUOTES.sub('', line))
+    if not match or match[0] in ('操作','转场') or re.search(r'未见|看不出|无明显|没看到|未发生|不动|没动|没有', line):
+        return ''
+    return match[0]
+
+
+def visual_depth(analysis):
+    """Count different actions, plus those also seen in the other sampling.
+
+    A repeated verb alone is not corroboration. Require an overlapping fragment
+    around the action. This only affects space, never licenses a new claim.
+    """
+    seen = []
+    for source in (analysis.vision_text, analysis.premium_vision_text):
+        actions = {}
+        for line in _observed_lines(source, analysis, changes_only=True):
+            verb = _change(line)
+            start = line.index(verb)
+            fragments = {line[i:i+4] for i in range(max(0, start-2), start+1)
+                         if re.fullmatch(r'[\u4e00-\u9fff]{4}', line[i:i+4])}
+            actions.setdefault(verb, set()).update(fragments)
+        seen.append(actions)
+    a, b = seen
+    return max(len(a), len(b)), sum(bool(a[k] & b[k]) for k in a.keys() & b.keys())
+
+
+def observations(source, analysis, limit):
+    """Keep adjacent setup/payoff lines together. Do not manufacture a sequence."""
+    lines = list(_observed_lines(source, analysis))
     if not lines:
         return ''
     if limit <= 0 or sum(map(len, lines))+len(lines) <= limit:
@@ -391,11 +467,23 @@ def observations(source, analysis, limit):
                 + int(i in (0, len(lines)-1)) - 2 * bool(_NOT_FACT.search(line)))
     chosen = set()
     remaining = limit
-    for i in sorted(range(len(lines)), key=rank, reverse=True):
+    # Keep varied actions before spending the remaining space on repeated
+    # descriptions of the same motion. Output always follows source order.
+    ranked = sorted(range(len(lines)), key=rank, reverse=True)
+    changes = {}
+    for i in ranked:
+        change = _change(lines[i])
+        if change:
+            changes.setdefault(change, i)
+    kept = set()
+    for i in [*changes.values(), *ranked]:
+        if i in chosen or lines[i] in kept:
+            continue
         ids = ([i-1] if i and _CUT.search(lines[i]) else []) + [i]
-        cost = sum(len(lines[j])+1 for j in ids if j not in chosen)
+        cost = sum(len(lines[j])+3 for j in ids if j not in chosen)
         if cost <= remaining:
             chosen.update(ids)
+            kept.update(lines[j] for j in ids)
             remaining -= cost
     if not chosen:
         return lines[max(range(len(lines)),key=rank)][:limit]

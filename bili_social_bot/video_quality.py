@@ -7,7 +7,7 @@ from .answer_facts import unverified_claim
 from .role_identity import output_role_conflict
 from .reply_style import fingerprint, similar
 from .scene_selection import is_frame
-from .scene_checks import context_issue, independent_after_cut, only_appearance, sentences, visual_issue
+from .scene_checks import context_issue, independent_after_cut, only_appearance, sentences, visual_depth, visual_issue
 from .morph import current_morph
 
 _INTERNAL = re.compile(r'角色识别|已确认角色|角色一致性|高精度复核|置信度|候选角色|识别结论|关键帧|抽帧|证据不足|视觉模型|转写结果|无法确认角色|故事板拼图|根据(?:所给|提供的)材料')
@@ -22,7 +22,7 @@ _TOPICS = {
     'game':'挑一次操作、走位或选择及可见结果，别凭空报难度、数值和通关。',
     'music':'有歌词就选一句意思或画面呼应。没有歌词就谈可见演奏动作或画面，不猜听感。',
     'story':'从前后的动作、道具或台词里选一处呼应，别凭外观续写关系和动机。',
-    'other':'只挑一处能指得出来的细节和自己的反应，别概括整片。',
+    'other':'从能指得出来的细节聊起，有相关变化就说说自己的反应，别概括整片。',
 }
 _EMPTY = re.compile(r'^(?>这[个段支部]|整个|感觉|真的|很|挺|太有|太|非常|特别|超级|有点|一点|也|还|都|的|我|恋恋|喜欢|看得|看完|让人|让|人|看着|好看|舒服|不错|好棒|好|棒|视频|画面|场景|角色|细节|氛围感?|气氛|节奏|表现|有|意思|可爱|开心|用心|精彩|了|呢|呀|啊|啦|哦|哇|[！!，,。~～\s])+$')
 _STOCK = re.compile(r'^(?:呀|咦|诶呀|哇哦?|嘛)[，,、！!～~\s]+(?=这)')
@@ -251,10 +251,17 @@ def evidence(item, analysis, configured=500):
     elif 0<duration<=15:cap=80
     elif frames<2 or (frames<4 and words<80):cap=100
     elif topic=='comedy':cap=120
-    elif duration>=300 and frames>=10 and words>=500:cap=500
-    elif _GAME.search(title):cap=250
-    elif music or _STORY.search(title):cap=350
-    else:cap=180
+    elif duration>=120 and frames>=10 and words>=500:cap=500
+    else:
+        cap = 250 if topic=='game' else 350 if topic in ('music','story') else 180
+        if duration >= 60 and frames >= 8:
+            changes, shared = visual_depth(analysis)
+            if (duration >= 90 and frames >= 12 and changes >= 3
+                    and (words >= 220 or shared >= 2 or
+                         (duration >= 150 and frames >= 16 and changes >= 5))):
+                cap = 500
+            elif changes >= 3 or words >= 180:
+                cap = max(cap, 350)
     return Evidence(frames,words,min(cap,int(configured or 500)),topic=='music',topic)
 
 

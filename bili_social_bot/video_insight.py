@@ -49,6 +49,24 @@ def speech_lines(segments):
     return '\n'.join(lines)
 
 
+def corroborated_speech(candidate, analysis):
+    """Only reinstate a short ASR result, never promote OCR to dialogue."""
+    if (not candidate or analysis.music_identify_text or analysis.audio_text
+            or analysis.subtitle_text or len(candidate) > 12):
+        return ''
+    def plain(s):
+        return re.sub(r'[\s，。！？、,.!?…]+', '', s)
+    words = plain(candidate)
+    if (not re.fullmatch(r'[\u4e00-\u9fff]{4,8}', words) or len(set(words)) < 3
+            or words in plain(analysis.title)
+            or re.search(r'感谢|谢谢|观看|关注|点赞|字幕|投币|开始|结束|继续|退出|暂停|完成|'
+                         r'分享|重试|返回|菜单|广告|提示|收藏|三连|频道|订阅|播放', words)):
+        return ''
+    matches = sum(any(plain(line) == words for line in group.splitlines())
+                  for group in (analysis.screen_lines or {}).values())
+    return candidate if matches >= 2 else ''
+
+
 def audio_source(analysis):
     sources=[]
     if (getattr(analysis,'subtitle_text','') or '').strip():

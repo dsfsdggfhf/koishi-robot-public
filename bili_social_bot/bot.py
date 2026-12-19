@@ -33,7 +33,7 @@ from .emotes import EmoteSelector
 from .free_model_guard import guard_free_model_output
 from .greeting_delivery import (greeting_pause_remaining, greeting_wait_remaining, is_greeting_risk_error, pause_scheduled_greetings)
 from .media import MediaAnalysis, MediaAnalyzer
-from . import video_insight, video_quality
+from . import comment_review, video_insight, video_quality
 from .role_identity import output_role_conflict
 from .metrics import emit_round_metrics
 from .morph import apply_morph, current_morph
@@ -301,6 +301,11 @@ class SocialBot:
             raise
         finally:
             self.state.save()
+            if not self.config.dry_run:
+                try:
+                    comment_review.collect(self.state._path, self.state.data.get("history", []))
+                except Exception as exc:
+                    self.log(f"评论统计暂未更新（{type(exc).__name__}）", "WARN")
             emit_round_metrics(
                 self.log,
                 mode="run",
@@ -3302,12 +3307,13 @@ class SocialBot:
                     self.state.mark_video_comment_skipped(item.bvid, reason=f"东方合规:{touhou_check.reason}")
                 continue
             text = touhou_check.text
+            detail_hits = video_quality.detail_hits(text,analysis) if analysis.comment_limit else 0
             ok, reason, safe_text = validate_comment(
                 text,
                 self.config.forbidden_words,
                 marker=self.config.ai_marker,
                 require_marker=self.config.require_ai_marker,
-                matched_details=video_quality.detail_hits(text,analysis) if analysis.comment_limit else 0,
+                matched_details=detail_hits,
             )
             if ok and analysis is not None and analysis.comment_limit:
                 ev = video_quality.evidence(item,analysis,analysis.comment_limit)
@@ -3371,6 +3377,7 @@ class SocialBot:
                         "style_marks": video_quality.style_marks(safe_text),
                         "fumo_suffix": "fumo" in safe_text.casefold() and "fumo" not in plain.casefold(),
                         "rapid_transition": "紧接着" in safe_text,
+                        "draft_chars": _draft_len, "detail_hits": detail_hits,
                         "comment_chars": len(safe_text), "comment_limit": analysis.comment_limit,
                         "video_frames": video_quality.evidence(item,analysis).frames,
                         "word_evidence": bool(analysis.audio_text or analysis.subtitle_text),
