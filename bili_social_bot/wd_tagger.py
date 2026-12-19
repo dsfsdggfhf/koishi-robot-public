@@ -12,7 +12,8 @@ TAGS = Path('data/models/wd-selected_tags.csv')
 
 
 class WDTagger:
-    def __init__(self, model_path: Path | str = MODEL, tags_path: Path | str = TAGS):
+    def __init__(self, model_path: Path | str = MODEL, tags_path: Path | str = TAGS, *, single_cpu: bool = False):
+        self.single_cpu = single_cpu
         self.model_path = Path(model_path)
         self.tags_path = Path(tags_path)
         self._session = None
@@ -29,10 +30,12 @@ class WDTagger:
             import onnxruntime as ort
             providers = [p for p in ('CUDAExecutionProvider', 'CPUExecutionProvider')
                          if p in ort.get_available_providers()]
+            if self.single_cpu:
+                providers = ['CPUExecutionProvider']
             options = ort.SessionOptions()
             if providers == ['CPUExecutionProvider']:
                 options.enable_cpu_mem_arena = False
-            options.intra_op_num_threads = 3
+            options.intra_op_num_threads = 1 if self.single_cpu else 3
             options.add_session_config_entry('session.intra_op.allow_spinning', '0')
             self._session = ort.InferenceSession(str(self.model_path), sess_options=options, providers=providers or None)
             inp = self._session.get_inputs()[0]

@@ -29,8 +29,8 @@ from .character_samples import format_sample_match_hint, match_character_samples
 from .constants import *
 from .role_identity import (parse_frame_roles, additional_roles, make_identity,
     identity_context, apply_identity, output_role_conflict, role_candidate_metadata, verification_images,
-    role_policy, local_frame_candidates, cached_identity)
-from .role_names import canonical_role, role_alias_map, single_image_wd_alias_map
+    role_policy, local_frame_candidates, single_image_role, cached_identity)
+from .role_names import canonical_role, role_alias_map
 
 
 # 上游限流/过载类错误：命中时放慢重试、兜底不重复打 premium（下轮自然重试该视频）。
@@ -266,14 +266,8 @@ class MediaAnalyzer:
             if tagger is None:
                 return ""
             hits = tagger.predict(path, topk=3)
-        threshold = max(0.90, float(self.config.get("wd_min_score", .6)))
-        aliases = single_image_wd_alias_map(self.character_recognizer.aliases())
-        candidates = local_frame_candidates(hits, aliases, threshold)
-        if not candidates or candidates[0]["reason"] != "counted_primary":
-            return ""
-        if any(c["reason"] == "invalid_score" or c["score"] >= .35 for c in candidates[1:]):
-            return ""
-        return candidates[0]["name"]
+        return single_image_role(hits, self.character_recognizer.aliases(),
+                                 self.config.get("wd_min_score", .6))
 
     def _character_recognition_cfg(self) -> dict[str, Any]:
         return self.character_recognizer.cfg()

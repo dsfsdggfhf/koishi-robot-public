@@ -69,6 +69,17 @@ def role_policy(cfg: dict) -> dict:
             'min_score': float(cfg.get('wd_min_score', .6) or .6)}
 
 
+def single_image_role(hits: list, aliases: dict, minimum: float) -> str:
+    """Share exactly the same conservative WD decision on both desktop paths."""
+    from .role_names import single_image_wd_alias_map
+    candidates = local_frame_candidates(hits, single_image_wd_alias_map(aliases), max(.90, float(minimum)))
+    if not candidates or candidates[0]["reason"] != "counted_primary":
+        return ""
+    if any(c["reason"] == "invalid_score" or c["score"] >= .35 for c in candidates[1:]):
+        return ""
+    return candidates[0]["name"]
+
+
 def local_frame_candidates(hits: list, aliases: dict, min_score: float) -> list[dict]:
     """Keep top-k evidence, but only a known primary hit can cast one frame vote."""
     candidates = []

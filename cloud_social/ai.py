@@ -88,6 +88,7 @@ class RelayAI:
     def __init__(self,config,secrets,store):
         self.providers=config['providers']
         self.role_gallery=None
+        self.desktop_roles=None
         self.vision_provider=config.get('vision_provider')
         self.vision_fallback_providers=config.get('vision_fallback_providers') or []
         self.emergency_provider=config.get('emergency_text_provider')
@@ -120,9 +121,14 @@ class RelayAI:
             images=[p.get('image_url') for p in recent if isinstance(p,dict) and p.get('type')=='image_url']
             if (len(texts)==len(images)==1 and isinstance(texts[0],str) and isinstance(images[0],dict)
                     and IDENTIFY.fullmatch(texts[0].strip())):
-                role=await asyncio.to_thread(self.role_gallery.lookup,images[0].get('url',''))
+                image=images[0].get('url','')
+                role=await asyncio.to_thread(self.role_gallery.lookup,image)
                 if role:
                     return self._suffix(f'这张图和恋恋记得的那张好像，是{role}呀。',flags),None
+                if self.desktop_roles is not None:
+                    name=await self.desktop_roles.lookup(image)
+                    if name:
+                        return self._suffix(f'这张画里最像「{name}」。',flags),None
                 role_cards=self.role_gallery.cards
         if not vision and isinstance(recent,str):
             known=(public_facts_reply(recent,cloud=True) or personal_answer(recent,self.store,uid)
