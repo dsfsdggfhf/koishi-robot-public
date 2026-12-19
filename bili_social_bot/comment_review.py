@@ -123,6 +123,8 @@ def report(path, days=7, *, now=None):
                 measured=len(measured), mean_chars=avg('chars'), mean_draft=avg('draft'),
                 short_80=sum(r['chars'] <= 80 for r in measured),
                 long_400_500=sum(400 <= r['chars'] <= 500 for r in measured),
+                over_500=sum(r['chars'] > 500 for r in measured),
+                by_limit=dict(Counter(r['cap'] for r in measured if r['cap'])),
                 rich=len(rich), rich_under_100=sum(r['chars'] < 100 for r in rich),
                 mean_frames=avg('frames'), no_words=sum(r['words']==0 for r in sent),
                 openings=len(openings), repeated_openings=len(openings)-len(set(openings)),

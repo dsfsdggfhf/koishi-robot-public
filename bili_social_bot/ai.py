@@ -221,14 +221,20 @@ COMMENT_POINT_GUIDANCE = (
 
 def _comment_length_guidance(max_len: int) -> str:
     """The limit is based on actual evidence, not a quota to fill."""
-    n=int(max_len or 120)
-    if n >= 500:
-        body = ("素材充分时写一条400～500字的长评。围绕最想聊的一件事，"
-                "把两三处有联系的具体细节讲透，聊聊哪里改变了你的期待、为什么偏爱那个处理。"
-                "每种感受都要有具体依据，少用总结句。")
+    from .video_quality import COMMENT_TARGETS
+    n = int(max_len or 120)
+    target = COMMENT_TARGETS.get(n)
+    if target:
+        body = f"素材充分时，正文目标{target}～{n}字。"
+        if n >= 550:
+            body += ("围绕最想聊的一件事，把两三处有联系的具体细节讲透，"
+                     "聊聊哪里改变了你的期待、为什么偏爱那个处理。每种感受都要有依据，少用总结句。")
+        elif n >= 300:
+            body += "从最有意思的细节切入，把能核对的变化和自己的感受连起来。"
+        else:
+            body += "接住笑点或说清一个细节就好。"
     elif n >= 160:
-        body = (f"有细节可以展开时，写到{n*3//5}～{n*9//10}字左右。"
-                "从有意思的动作或一句话切入，把它和能对上的变化、自己的感受连起来。")
+        body = f"有细节可以展开时，写到{n*3//5}～{n*9//10}字左右。"
     else:
         body = "只有一个笑点或一处细节时，接住就好。"
     return (f"最长{n}字。{body}线索不够就写短，别重复、脑补或凑字数。没有可靠细节就留空。")
@@ -2330,7 +2336,7 @@ class AIClient:
                     # 默认仍是旗舰档；要改成 terra 只需在 config 的 step_models 里加一行。
                     default_model=getattr(self, "comment_polish_model", "") or self.premium_text_model,
                     model=getattr(self, "comment_polish_model", "") or self.premium_text_model,
-                    max_tokens=max(400, min(900, int(max_len * 1.8))),
+                    max_tokens=max(400, min(1260, int(max_len * 1.8))),
                     use_premium=True,
                 ),
                 timeout=45,

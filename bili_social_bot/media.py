@@ -883,11 +883,13 @@ class MediaAnalyzer:
 
         ai_throttle = False  # 本视频 AI 生成是否遇到上游限流/过载（抑制重复付费调用）
         budgets = _quality_budgets(cfg)
-        ev = video_quality.evidence(item,analysis,cfg.get("comment_max_length", 500))
+        ev = video_quality.evidence(item, analysis, cfg.get("comment_max_length", video_quality.DEEP[1]))
         _eff_comment_len = ev.limit
         analysis.comment_limit = ev.limit if want_comment else 0
         if want_comment:
-            analysis.notes.append(f"评论依据：视频帧{ev.frames}张，字幕及转写{ev.words}字，上限{ev.limit}字")
+            target = video_quality.COMMENT_TARGETS.get(ev.limit)
+            span = f"目标{target}～{ev.limit}字" if target else f"上限{ev.limit}字"
+            analysis.notes.append(f"评论依据：视频帧{ev.frames}张，字幕及转写{ev.words}字，{span}")
             if not ev.usable:
                 analysis.notes.append("只有封面、首图或元数据，跳过模板和观后评论")
                 want_comment = False
@@ -895,7 +897,7 @@ class MediaAnalyzer:
                 cfg["comment_max_length"] = ev.limit
                 recent = video_quality.style_hint(rule.get("_recent_comment_marks",()))
                 recent += video_insight.direction(analysis,rule)
-                if rule.get("_short_rhythm") and ev.limit <= 120:
+                if rule.get("_short_rhythm") and ev.limit <= video_quality.BRIEF[1]:
                     recent += "评论区常用短句，适合时直接接一句。具体提问和详细邀请优先。"
                 cfg["comment_style"] = recent + ev.instruction() + str(cfg.get("comment_style") or "")
         gen_budget = int(budgets.get("max_tokens") or 620)
@@ -958,6 +960,7 @@ class MediaAnalyzer:
                                     mm_images,
                                     comment_style=str(cfg.get("comment_style") or "自然、具体、真诚，像认真看过后的普通评论"),
                                     comment_max_len=_eff_comment_len,
+                                    max_tokens=max(700, min(2200, int(_eff_comment_len * 3.2))),
                                     persona_prompt=pp,
                                     knowledge_text=kt,
                                 ),
@@ -3281,7 +3284,7 @@ def _analysis_cache_key(item: VideoItem, cfg: dict[str, Any], text_model: str, v
                         persona_prompt: str = "", knowledge_text: str = "") -> str:
     relevant = {
         "evidence_version": 6,
-        "comment_voice": 2,
+        "comment_voice": 3 if cfg.get("generate_comment") else 2,
         "screen_ocr": bool(cfg.get("screen_ocr", True)),
         "focus_seconds": cfg.get("focus_seconds"),
         "ffmpeg_available": bool(_find_tool("ffmpeg", str(cfg.get("ffmpeg_path") or ""))),
@@ -3349,6 +3352,8 @@ def _analysis_cache_key(item: VideoItem, cfg: dict[str, Any], text_model: str, v
         "persona_hash": hashlib.sha256((persona_prompt or "").encode("utf-8")).hexdigest()[:12],
         "knowledge_hash": hashlib.sha256((knowledge_text or "")[:8000].encode("utf-8")).hexdigest()[:12],
     }
+    if cfg.get("generate_comment"):
+        relevant["comment_tags"] = sorted(set(map(str, getattr(item, 'tags', None) or [])))
     raw = json.dumps(relevant, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 

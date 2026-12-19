@@ -13,17 +13,101 @@ from .morph import current_morph
 _INTERNAL = re.compile(r'角色识别|已确认角色|角色一致性|高精度复核|置信度|候选角色|识别结论|关键帧|抽帧|证据不足|视觉模型|转写结果|无法确认角色|故事板拼图|根据(?:所给|提供的)材料')
 _MOTION = re.compile(r'接着|然后|一开始|开头|后来|后面|最后|收尾|结尾|结局|转场|切到|镜头(?:一转|切|推|拉)|突然|紧接着|逐渐|慢慢变|第?\d+秒|从.+变成|拿起|走过|跑到|转身|跳起|挥手|眨眼|动起来|全程|整段')
 _SOUND = re.compile(r'听(?:到|见|起来|出)|鼓点|鼓声|琴声|乐器|吉他声|钢琴声|音色|唱腔|低音|高音|和声|声线|配乐响|声音响|音乐响|旋律响')
-_MUSIC = re.compile(r'音乐|演奏|翻唱|编曲|钢琴|原曲|乐曲|音游|交响|纯音|MV\b|vocal|remix',re.I)
-_GAME = re.compile(r'游戏|实况|通关|弹幕射击|符卡|攻略|打法|卡牌|战斗|boss|lunatic',re.I)
-_STORY = re.compile(r'剧情|故事|手书|剧场|漫画|访谈|解说|考据|科普')
-_COMEDY = re.compile(r'搞笑|整活|玩梗|沙雕|喜剧|抽象|段子|反转|鬼畜|笑点|meme',re.I)
+_MUSIC = re.compile(r'音乐|演奏|翻唱|编曲|钢琴|原曲|乐曲|音游|交响|纯音|歌曲|同人曲|'
+                    r'(?<![A-Za-z])(?:MV|BGM|OST|vocal|remix|arrange|XFD)(?![A-Za-z])', re.I)
+_ART = re.compile(r'绘画|板绘|手绘|画画|画师|上色|绘制|速绘|插画|水彩|涂鸦|speedpaint', re.I)
+_DANCE = re.compile(r'MMD|舞蹈|宅舞|跳舞|舞曲', re.I)
+_GAME = re.compile(r'游戏|实况|通关|弹幕射击|符卡|攻略|打法|卡牌|战斗|走位|避弹|'
+                   r'boss|lunatic|no\s*miss|(?<![a-z])(?:stg|replay)(?![a-z])', re.I)
+_TECH = re.compile(r'技术(?:展示|演示|分享|解析|教程)|开发日志|编程|建模教程|调参|算法演示|制作教程|工具演示')
+_STORY = re.compile(r'剧情|故事|手书|手描|剧场|漫画|访谈|考据|科普|叙事')
+_COMEDY = re.compile(r'搞笑|整活|玩梗|沙雕|喜剧|抽象|段子|反转|鬼畜|笑点|meme', re.I)
+_STILL = re.compile(r'单图|静图|静态展示|一图流|壁纸展示|静止画展示')
 _TOPICS = {
     'comedy':'抓最意外的反差，顺着笑点接一句，别解释梗或逐项报画面。',
-    'game':'挑一次操作、走位或选择及可见结果，别凭空报难度、数值和通关。',
+    'game':'围绕操作、走位或选择及可见结果展开，别凭空报难度、数值和通关。',
+    'tech':'从演示里能核对的操作、效果和用途聊起，不补参数、跑分或未展示的步骤。',
     'music':'有歌词就选一句意思或画面呼应。没有歌词就谈可见演奏动作或画面，不猜听感。',
-    'story':'从前后的动作、道具或台词里选一处呼应，别凭外观续写关系和动机。',
+    'art':'从能核对的构图、用色和局部聊起。只有成图就不猜绘制步骤或工具。',
+    'dance':'从舞步、姿势或布景的变化写起，没对准时间别断言踩点或镜头同步。',
+    'story':'从前后的动作、道具或台词里找呼应，别凭外观续写关系和动机。',
     'other':'从能指得出来的细节聊起，有相关变化就说说自己的反应，别概括整片。',
 }
+
+# Upper bounds are hard limits. Lower bounds are writing targets, never a
+# reason to pad, reroll, or reject a grounded short response.
+BRIEF = (80, 150)
+DAILY = (150, 300)
+ART = (300, 450)
+STORY = (400, 550)
+TECHNICAL = (450, 600)
+DEEP = (550, 700)
+COMMENT_TARGETS = {hi: lo for lo, hi in (BRIEF, DAILY, ART, STORY, TECHNICAL, DEEP)}
+
+
+def _topic(title, tags):
+    # Prefer specific title cues over a broad platform tag such as 游戏 or 动画.
+    for text in (title, ' '.join(map(str, tags or []))):
+        if _COMEDY.search(text):
+            return 'comedy'
+        if _STILL.search(text):
+            return 'other'
+        if _STORY.search(text):
+            return 'story'
+        if _TECH.search(text):
+            return 'tech'
+        if _DANCE.search(text):
+            return 'dance'
+        if _ART.search(text):
+            return 'art'
+        if _GAME.search(text):
+            return 'game'
+        if _MUSIC.search(text):
+            return 'music'
+        if re.search('动画|解说', text):
+            return 'story'
+    return 'other'
+
+
+def _speech_coverage(transcripts):
+    """Bounded distinct phrases, so looping ASR and duplicate subtitles cannot unlock depth."""
+    seen = set()
+    for text in transcripts:
+        for i in range(min(8000, len(text)-3)):
+            seen.add(text[i:i+4])
+            if len(seen) >= 500:
+                return 500
+    return len(seen)
+
+
+def _comment_ceiling(topic, duration, frames, transcripts, analysis):
+    words = sum(map(len, transcripts))
+    if frames < 2 and words < 12:
+        return 0
+    if frames < 2 or (frames < 4 and words < 80):
+        return 100
+    if topic == 'comedy' or 0 < duration <= 30:
+        return BRIEF[1]
+
+    coverage = _speech_coverage(transcripts)
+    changes, shared = visual_depth(analysis)
+    # A long runtime, track fingerprint or a large pile of similar frames
+    # cannot by itself support a long comment.
+    rich = (coverage >= 500 or (changes >= 3 and (coverage >= 220 or shared >= 2))
+            or (frames >= 16 and changes >= 5))
+    if frames >= 12 and rich and (duration >= 300 or (topic == 'story' and duration >= 90)):
+        return DEEP[1]
+    if topic in ('story', 'game', 'tech'):
+        if frames >= 8 and (coverage >= 120 or changes >= 2 or shared >= 1):
+            return STORY[1] if topic == 'story' else TECHNICAL[1]
+    if topic in ('art', 'music', 'dance') and frames >= 4 and (coverage >= 60 or changes >= 2 or shared):
+        return ART[1]
+    if frames < 4 or (not changes and coverage < 24 and
+                      len((analysis.vision_text + analysis.premium_vision_text).strip()) < 40):
+        return BRIEF[1]
+    return DAILY[1]
+
+
 _EMPTY = re.compile(r'^(?>这[个段支部]|整个|感觉|真的|很|挺|太有|太|非常|特别|超级|有点|一点|也|还|都|的|我|恋恋|喜欢|看得|看完|让人|让|人|看着|好看|舒服|不错|好棒|好|棒|视频|画面|场景|角色|细节|氛围感?|气氛|节奏|表现|有|意思|可爱|开心|用心|精彩|了|呢|呀|啊|啦|哦|哇|[！!，,。~～\s])+$')
 _STOCK = re.compile(r'^(?:呀|咦|诶呀|哇哦?|嘛)[，,、！!～~\s]+(?=这)')
 _SOURCE = re.compile(r'出处|出自|来源|原作|原视频|原曲|哪一?集|哪一?部|什么番|哪里来的|谁做的|作者是谁|曲名|歌名|什么歌|什么曲|BGM是',re.I)
@@ -234,7 +318,7 @@ class Evidence:
         return ''.join(rules)
 
 
-def evidence(item, analysis, configured=500):
+def evidence(item, analysis, configured=DEEP[1]):
     paths={str(p).replace('\\','/') for p in analysis.image_paths}
     frames=sum(is_frame(p) for p in paths)
     described=getattr(analysis,'described_frames',None)
@@ -242,27 +326,10 @@ def evidence(item, analysis, configured=500):
     if not (analysis.vision_text.strip() or analysis.premium_vision_text.strip()):frames=0
     transcripts={re.sub(r'[\W_]+','',s or '') for s in (analysis.subtitle_text,analysis.audio_text)}
     words=sum(len(s) for s in transcripts)
-    title=' '.join([item.title,*map(str,item.tags or [])])
-    music=bool(_MUSIC.search(title))
-    topic=('comedy' if _COMEDY.search(title) else 'game' if _GAME.search(title)
-           else 'music' if music else 'story' if _STORY.search(title) else 'other')
-    duration=item.duration or 0
-    if frames<2 and words<12:cap=0
-    elif 0<duration<=15:cap=80
-    elif frames<2 or (frames<4 and words<80):cap=100
-    elif topic=='comedy':cap=120
-    elif duration>=120 and frames>=10 and words>=500:cap=500
-    else:
-        cap = 250 if topic=='game' else 350 if topic in ('music','story') else 180
-        if duration >= 60 and frames >= 8:
-            changes, shared = visual_depth(analysis)
-            if (duration >= 90 and frames >= 12 and changes >= 3
-                    and (words >= 220 or shared >= 2 or
-                         (duration >= 150 and frames >= 16 and changes >= 5))):
-                cap = 500
-            elif changes >= 3 or words >= 180:
-                cap = max(cap, 350)
-    return Evidence(frames,words,min(cap,int(configured or 500)),topic=='music',topic)
+    topic = _topic(item.title, item.tags)
+    cap = _comment_ceiling(topic, item.duration or 0, frames, transcripts, analysis)
+    limit = min(cap, int(configured or DEEP[1]))
+    return Evidence(frames, words, limit, topic == 'music', topic)
 
 
 def detail_hits(text,analysis,*,transcript_only=False):

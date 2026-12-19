@@ -3315,8 +3315,10 @@ class SocialBot:
                 require_marker=self.config.require_ai_marker,
                 matched_details=detail_hits,
             )
+            final_frames = None
             if ok and analysis is not None and analysis.comment_limit:
                 ev = video_quality.evidence(item,analysis,analysis.comment_limit)
+                final_frames = ev.frames
                 if not video_quality.supported(safe_text,analysis,ev) or len(safe_text)>ev.limit:
                     ok,reason=False,"内容超出本次取得的素材或篇幅"
             if ok and video_quality.repeated(safe_text,self.state.data.get("history",[])):
@@ -3379,7 +3381,8 @@ class SocialBot:
                         "rapid_transition": "紧接着" in safe_text,
                         "draft_chars": _draft_len, "detail_hits": detail_hits,
                         "comment_chars": len(safe_text), "comment_limit": analysis.comment_limit,
-                        "video_frames": video_quality.evidence(item,analysis).frames,
+                        "video_frames": (final_frames if final_frames is not None else
+                                         video_quality.evidence(item,analysis).frames),
                         "word_evidence": bool(analysis.audio_text or analysis.subtitle_text),
                         "lyric_opener": safe_text.startswith(("♪","♬","♩","♫"))})
                     await self._like_and_favorite(item, rule, analysis)
@@ -3925,7 +3928,7 @@ class SocialBot:
         is_ai = strategy in {"ai", "ai_draft", "media", "ai_or_template"}
         if is_ai:
             # Never let the template fallback undo the role or evidence checks.
-            ev=video_quality.evidence(item,analysis,analysis.comment_limit or 500)
+            ev=video_quality.evidence(item,analysis,analysis.comment_limit or video_quality.DEEP[1])
             analysis.comment_limit=ev.limit
             text=video_quality.clean_draft(analysis.comment_draft,analysis,ev)
             if not text:return ""

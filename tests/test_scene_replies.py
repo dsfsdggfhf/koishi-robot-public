@@ -67,7 +67,7 @@ class SceneTests(unittest.IsolatedAsyncioTestCase):
 
     def test_genre_and_uninformative_sentences(self):
         for title,topic,phrase in [('搞笑小剧场','comedy','笑点'),('游戏实况','game','操作'),
-                                   ('演奏','music','歌词'),('手书','story','呼应'),('小动画','other','细节')]:
+                                   ('演奏','music','歌词'),('手书','story','呼应'),('小动画','story','呼应'),('日常','other','细节')]:
             self.item.title=title
             ev=quality.evidence(self.item,self.a)
             self.assertEqual(ev.topic,topic)

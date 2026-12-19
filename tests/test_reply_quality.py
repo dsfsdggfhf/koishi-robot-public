@@ -30,17 +30,20 @@ class VideoChecks(unittest.IsolatedAsyncioTestCase):
     def test_real_frame_budget_and_floor(self):
         self.assertFalse(quality.evidence(self.item,self.a).usable)
         self.a.image_paths.extend(self.frames)
-        self.item.title='MMD'
-        self.assertEqual(quality.evidence(self.item,self.a).limit,180)
-        self.item.title='弹幕游戏攻略'
-        self.assertEqual(quality.evidence(self.item,self.a).limit,250)
-        self.item.title='音乐演奏'
-        self.assertEqual(quality.evidence(self.item,self.a).limit,350)
+        for title in ('MMD', '弹幕游戏攻略', '音乐演奏'):
+            self.item.title=title
+            self.assertEqual(quality.evidence(self.item,self.a).limit,150)
+        self.a.vision_text += '吧台边的女孩拿起纸花放在桌面上。窗前的小猫伸出爪子碰了碰纸花。'
+        for title, limit in [('MMD',450), ('弹幕游戏攻略',600), ('音乐演奏',450)]:
+            self.item.title=title
+            self.assertEqual(quality.evidence(self.item,self.a).limit,limit)
         self.item.duration=12
-        self.assertEqual(quality.evidence(self.item,self.a).limit,80)
+        self.assertEqual(quality.evidence(self.item,self.a).limit,150)
         self.item.duration=800
-        self.a.subtitle_text='有一段足够长的对话。'*80
-        self.assertEqual(quality.evidence(self.item,self.a).limit,500)
+        self.a.subtitle_text='有一段重复的对话。'*80
+        self.assertEqual(quality.evidence(self.item,self.a).limit,450)
+        self.a.subtitle_text=''.join(f'杯子放在第{i}个格子里。' for i in range(200))
+        self.assertEqual(quality.evidence(self.item,self.a).limit,700)
         self.assertEqual(quality.evidence(self.item,self.a,110).limit,110)
         self.assertNotIn('260',_comment_length_guidance(80))
         self.assertIn('80',_comment_length_guidance(80))
