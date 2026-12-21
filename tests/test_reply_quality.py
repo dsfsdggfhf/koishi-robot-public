@@ -34,14 +34,15 @@ class VideoChecks(unittest.IsolatedAsyncioTestCase):
             self.item.title=title
             self.assertEqual(quality.evidence(self.item,self.a).limit,150)
         self.a.vision_text += '吧台边的女孩拿起纸花放在桌面上。窗前的小猫伸出爪子碰了碰纸花。'
-        for title, limit in [('MMD',450), ('弹幕游戏攻略',600), ('音乐演奏',450)]:
+        for title, limit in [('MMD',650), ('弹幕游戏攻略',700), ('音乐演奏',550)]:
             self.item.title=title
             self.assertEqual(quality.evidence(self.item,self.a).limit,limit)
         self.item.duration=12
         self.assertEqual(quality.evidence(self.item,self.a).limit,150)
         self.item.duration=800
         self.a.subtitle_text='有一段重复的对话。'*80
-        self.assertEqual(quality.evidence(self.item,self.a).limit,450)
+        self.assertEqual(quality.evidence(self.item,self.a).limit,650)
+        self.item.duration=1200
         self.a.subtitle_text=''.join(f'杯子放在第{i}个格子里。' for i in range(200))
         self.assertEqual(quality.evidence(self.item,self.a).limit,700)
         self.assertEqual(quality.evidence(self.item,self.a,110).limit,110)

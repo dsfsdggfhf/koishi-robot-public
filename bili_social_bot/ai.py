@@ -204,7 +204,7 @@ def _pick_evenly_spaced_items(items: list[Any], limit: int) -> list[Any]:
 COMMENT_POINT_GUIDANCE = (
     "【看点纪律】先判断这条视频是什么类型（游戏实况/教程或技术展示/整活/手书或动画/音乐/剧情等），"
     "主观点必须选该类真正的看点：游戏→操作/难度/机制/版本内容；教程或技术→讲清楚的做法/用途/可复现的亮点；"
-    "整活→顺着笑点接一句；手书/动画/音乐/剧情→从让你停下来的细节聊起，有呼应就继续聊它带来的变化。"
+    "整活→顺着笑点聊；手书/动画/音乐/剧情→从让你停下来的细节聊起，有呼应就继续聊它带来的变化。"
     "把自己当成坐在评论区里的恋恋。偏爱小机关和出乎意料的动作，可以好奇、惋惜、偷乐，也可以有不同看法。"
     "只在有依据时说，不虚构亲身经历。直接接梗或表达偏好都行，别每次都先复述一遍再解释为什么好。"
     "禁止把观看过程写成文章骨架：全文最多出现 1 次‘先/然后/最后/开头/后半段’这类词，"
@@ -220,19 +220,19 @@ COMMENT_POINT_GUIDANCE = (
 
 
 def _comment_length_guidance(max_len: int) -> str:
-    """The limit is based on actual evidence, not a quota to fill."""
-    from .video_quality import COMMENT_TARGETS
+    from .video_quality import COMMENT_TARGETS, minimum_body_length
     n = int(max_len or 120)
     target = COMMENT_TARGETS.get(n)
+    floor = minimum_body_length(n)
+    if floor:
+        return (
+            f"请写完整长评，正文目标{target}～{n}字，最长{n}字。正文短于{floor}字会被退回，表情和空白不计入。"
+            "口语短句可以连成几段。围绕一个最想聊的看点，挑三到五处能核对的细节，"
+            "把自己在意的地方、前后呼应和感受自然写开。每段都要有新内容，别复述同一件事或堆空话。"
+            "写完检查篇幅。素材撑不起长评就留空，绝不编造动作、台词或人物关系。"
+        )
     if target:
-        body = f"素材充分时，正文目标{target}～{n}字。"
-        if n >= 550:
-            body += ("围绕最想聊的一件事，把两三处有联系的具体细节讲透，"
-                     "聊聊哪里改变了你的期待、为什么偏爱那个处理。每种感受都要有依据，少用总结句。")
-        elif n >= 300:
-            body += "从最有意思的细节切入，把能核对的变化和自己的感受连起来。"
-        else:
-            body += "接住笑点或说清一个细节就好。"
+        body = f"正文目标{target}～{n}字，接住笑点或说清一个细节就好。"
     elif n >= 160:
         body = f"有细节可以展开时，写到{n*3//5}～{n*9//10}字左右。"
     else:
@@ -243,6 +243,17 @@ def _comment_length_guidance(max_len: int) -> str:
 # 输入消息总字符预算：防止 persona/知识库/记忆/上下文叠加后超过模型上下文窗口
 # （曾出现 context_length_exceeded 报错）。中文按字符计，16000 字符对常见模型都很安全。
 CHAT_INPUT_BUDGET_CHARS = 16000
+_LAST_MESSAGE_RATIO = 0.45
+
+
+def _video_task_prompt(system: str, material: str, task: str) -> str:
+    """Reserve the task at the end when the chat budget would cut it off."""
+    total = len(VIDEO_EVIDENCE_BOUNDARY) + 1 + len(system) + len(material) + len(task)
+    limit = int(CHAT_INPUT_BUDGET_CHARS * _LAST_MESSAGE_RATIO)
+    if total > CHAT_INPUT_BUDGET_CHARS and len(material) + len(task) > limit:
+        marker = "\n……（视频资料过长，已截断）"
+        material = material[:max(0, limit - len(task) - len(marker))] + marker
+    return material + task
 
 
 def _budget_chat_messages(
@@ -285,7 +296,7 @@ def _budget_chat_messages(
             msgs[i] = {**msgs[i], "content": _cut(str(msgs[i].get("content") or ""), sys_limit)}
 
     # 2) 最后一条消息保底：最多占预算 45%
-    last_limit = int(budget_chars * 0.45)
+    last_limit = int(budget_chars * _LAST_MESSAGE_RATIO)
     if text_msgs and text_msgs[-1] == len(msgs) - 1:
         last_idx = len(msgs) - 1
         msgs[last_idx] = {**msgs[last_idx], "content": _cut(str(msgs[last_idx].get("content") or ""), last_limit)}
@@ -1574,8 +1585,9 @@ class AIClient:
         user = f"标题：{title}\n证据：\n{evidence[:EVIDENCE_MAX_CHARS]}"
         if knowledge_text:
             user += f"\n\n可参考的东方Project/角色知识：\n{knowledge_text[:KNOWLEDGE_CHARS_BRIEF]}"
-        user += "\n\n请生成这些字段：\n- " + "\n- ".join(tasks)
-        user += "\n\n只输出JSON，例如：{\"summary\":\"...\",\"comment\":\"...\",\"share_reason\":\"...\"}。不需要的字段可省略。"
+        task = "\n\n请生成这些字段：\n- " + "\n- ".join(tasks)
+        task += "\n\n只输出JSON，例如：{\"summary\":\"...\",\"comment\":\"...\",\"share_reason\":\"...\"}。不需要的字段可省略。"
+        user = _video_task_prompt(system, user, task) if want_comment else user + task
         raw = await self.chat([
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -1605,7 +1617,7 @@ class AIClient:
         user = f"标题：{title}\n证据：\n{evidence[:EVIDENCE_MAX_CHARS]}"
         if knowledge_text:
             user += f"\n\n可参考的东方Project/角色知识：\n{knowledge_text[:KNOWLEDGE_CHARS_FULL]}"
-        user += f"\n\n风格：{style}\n{_comment_length_guidance(max_len)}。"
+        user = _video_task_prompt(system, user, f"\n\n风格：{style}\n{_comment_length_guidance(max_len)}")
         # gpt-5.x 是推理模型：max_tokens 包含思维链，900 封顶会被思考部分吃掉，
         # 长评需留出正文与推理余量，仍受总预算限制。
         _ml = max(0, int(max_len or 0))

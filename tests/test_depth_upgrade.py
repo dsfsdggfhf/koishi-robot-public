@@ -51,7 +51,7 @@ class DepthTests(unittest.IsolatedAsyncioTestCase):
         return video_quality.evidence(self.item, self.a).limit
 
     def test_motion_without_transcript(self):
-        self.assertEqual(self.limit(), 700)
+        self.assertEqual(self.limit(), 650)
         self.assertEqual(video_quality.evidence(self.item, self.a, 220).limit, 220)
         self.a.described_frames = 1
         self.assertEqual(self.limit(), 0)
@@ -60,7 +60,7 @@ class DepthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.limit(), 150)
         self.item.duration = 202
         self.item.title = '玩梗整活'
-        self.assertEqual(self.limit(), 150)
+        self.assertEqual(self.limit(), 550)
 
     def test_static_uncertain_or_repeated(self):
         for source in ('一把小红伞，紫色纸花。'*20, _SCENES.split('。')[0]+'。',
@@ -68,7 +68,7 @@ class DepthTests(unittest.IsolatedAsyncioTestCase):
                        '小猫抬头看着靠近的红伞，爪子还留在原处。'*30):
             self.a.vision_text = source
             self.a.music_identify_text = '已识别到曲目'
-            self.assertIn(self.limit(), (150, 300))
+            self.assertEqual(self.limit(), 150)
         self.a.vision_text = _SCENES
         self.assertFalse(video_quality.supported('我听见钢琴声了。', self.a,
             video_quality.evidence(self.item, self.a)))
@@ -85,13 +85,17 @@ class DepthTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(check('看见它在红伞底下抱着纸花。'))
 
     def test_independent_sampling(self):
-        self.a.vision_text = '。'.join(_SCENES.split('。')[:3])+'。'
+        self.a.vision_text = _SCENES.split('。')[0]+'。'
         self.item.duration = 100
-        self.assertEqual(self.limit(), 550)
+        self.assertEqual(self.limit(), 150)
         self.a.premium_vision_text = self.a.vision_text
-        self.assertEqual(self.limit(), 700)
+        self.assertEqual(scene_checks.visual_depth(self.a), (1, 1))
+        self.assertEqual(self.limit(), 150)
         self.a.premium_vision_text = '一个少年推开铁窗，远处全是白云。'
-        self.assertEqual(self.limit(), 550)
+        self.assertEqual(scene_checks.visual_depth(self.a)[1], 0)
+        self.assertEqual(self.limit(), 150)
+        self.a.subtitle_text = _SCENES
+        self.assertEqual(self.limit(), 650)
 
     def test_short_speech_requires_both_sources(self):
         a = self.a
@@ -117,6 +121,7 @@ class DepthTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rich_comment_survives_generation_and_validation(self):
         self.item.duration = 85
+        self.item.tags = []
         self.assertEqual(self.limit(), 550)
         self.assertTrue(400 <= len(_LONG) <= 550, len(_LONG))
         client = SimpleNamespace(available=lambda: True, premium_text_model='offline',
@@ -131,7 +136,7 @@ class DepthTests(unittest.IsolatedAsyncioTestCase):
         for mock in (client.chat, client.chat_for_step):
             mock.assert_awaited_once()
             prompt = mock.await_args.args[0][-1]['content']
-            self.assertIn('400～550', prompt)
+            self.assertIn('500～550', prompt)
             self.assertNotIn('能用一句说清就停', prompt)
         ev = video_quality.evidence(self.item, a)
         a.comment_draft = video_quality.prepare_draft(_LONG, a, ev, self.item, ())
@@ -143,15 +148,35 @@ class DepthTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(validate_comment(text, [], matched_details=video_quality.detail_hits(text,a))[0])
         self.assertTrue(video_quality.supported(text,a,ev))
 
-    def test_six_ranges_and_requested_override(self):
+    async def test_long_material_preserves_comment_task_after_budgeting(self):
+        from bili_social_bot.ai import _budget_chat_messages, VIDEO_EVIDENCE_BOUNDARY, CHAT_INPUT_BUDGET_CHARS
+        ai = SimpleNamespace(available=lambda: True, premium_text_model='offline',
+                             chat=AsyncMock(return_value='{}'), chat_for_step=AsyncMock(return_value=''))
+        options = dict(persona_prompt='设定'*4000, knowledge_text='知识'*1600)
+        material = _SCENES * 100
+        await AIClient.analyze_video_text(ai, '视频', material, want_summary=True,
+                                          want_comment=True, comment_max_len=700, **options)
+        await AIClient.generate_comment(ai, '视频', material, style='请重写', max_len=700, **options)
+        for call, field in ((ai.chat, '只输出JSON'), (ai.chat_for_step, '请重写')):
+            messages = call.await_args.args[0]
+            messages[0]['content'] = VIDEO_EVIDENCE_BOUNDARY + '\n' + messages[0]['content']
+            result = _budget_chat_messages(messages)
+            self.assertLessEqual(sum(len(x['content']) for x in result), CHAT_INPUT_BUDGET_CHARS)
+            self.assertTrue(result[0]['content'].startswith(VIDEO_EVIDENCE_BOUNDARY))
+            self.assertIn(_SCENES, result[-1]['content'])
+            self.assertIn('650～700字', result[-1]['content'])
+            self.assertIn(field, result[-1]['content'])
+
+    def test_classic_ranges_and_requested_override(self):
         cases = [
-            ('简单玩梗', 180, 80, 150), ('游戏实况', 30, 80, 150),
-            ('单图展示', 80, 150, 300), ('普通日常', 180, 150, 300),
-            ('钢琴演奏', 120, 300, 450), ('绘画过程', 140, 300, 450),
-            ('普通MMD', 112, 300, 450), ('原创手书', 75, 400, 550),
-            ('小动画', 68, 400, 550), ('剧情向MMD', 72, 400, 550),
-            ('游戏实况', 240, 450, 600), ('技术展示', 220, 450, 600),
-            ('深度剧情', 160, 550, 700), ('实况', 300, 550, 700),
+            ('简单玩梗', 15, 70, 150), ('游戏实况', 30, 70, 150),
+            ('普通日常', 180, 500, 550), ('钢琴演奏', 120, 500, 550),
+            ('绘画过程', 140, 600, 650), ('普通MMD', 112, 600, 650),
+            ('原创手书', 75, 600, 650), ('小动画', 68, 600, 650),
+            ('剧情向MMD', 72, 600, 650), ('技术展示', 220, 600, 650),
+            ('游戏实况', 240, 650, 700), ('STG', 310, 650, 700),
+            ('日常', 479, 500, 550), ('日常', 480, 600, 650),
+            ('剧情', 1199, 600, 650), ('剧情', 1200, 650, 700),
         ]
         self.item.tags = []
         for title, seconds, start, ceiling in cases:
@@ -160,17 +185,33 @@ class DepthTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.limit(), ceiling)
                 hint = _comment_length_guidance(ceiling)
                 self.assertIn(f'{start}～{ceiling}字', hint)
-                self.assertIn('写短', hint)
+                self.assertEqual('完整长评' in hint, ceiling >= 550)
                 self.assertEqual(video_quality.evidence(self.item, self.a, 90).limit, 90)
         self.assertEqual(video_quality.evidence(self.item, self.a, 260).limit, 260)
         self.assertNotIn('700', _comment_length_guidance(260))
+
+    def test_body_floor_excludes_decoration_and_applies_after_cleaning(self):
+        self.assertEqual(video_quality.minimum_body_length(260), 0)
+        self.assertEqual(video_quality.minimum_body_length(150), 0)
+        for cap, minimum in ((550, 357), (650, 422), (700, 455)):
+            with self.subTest(cap=cap):
+                full = (_LONG + _LONG)[:minimum]
+                short = full[:-1] + ' [妙啊]\n[喜欢]'
+                self.assertTrue(_comment_quality(full, self.a, cap))
+                self.assertEqual(video_quality.body_length(short), minimum-1)
+                self.assertFalse(_comment_quality(short, self.a, cap))
+        self.a.comment_draft = _LONG[:_LONG.index('。')+1]
+        self.assertTrue(video_quality.clean_draft(self.a.comment_draft, self.a,
+                                                 video_quality.evidence(self.item, self.a)))
+        bot = SocialBot.__new__(SocialBot)
+        self.assertEqual(bot._render_comment_text(self.item, {'comment_strategy':'ai'}, [], self.a), '')
 
     def test_long_duration_and_duplicates_do_not_create_richness(self):
         self.item.title, self.item.duration = '游戏实况', 1800
         self.a.music_identify_text = '只有一首曲目'
         self.a.vision_text = '窗前的女孩拿起一把红色的小伞，伞柄上挂着一枝纸花。' * 30
         self.a.audio_text = self.a.subtitle_text = '不断重复同一句话。' * 250
-        self.assertLessEqual(self.limit(), 300)
+        self.assertEqual(self.limit(), 150)
         self.a.described_frames = 2
         self.assertLessEqual(self.limit(), 150)
         self.a.image_paths = ['cover.jpg']
@@ -188,6 +229,7 @@ class DepthTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rich_media_to_text_transport_and_final_checks(self):
         from bili_social_bot.media import MediaAnalyzer
+        self.item.duration = 1200
         draft = _LONG + (
             '还有个小地方，台阶角落本来就窄，伞沿挪过去，猫就有了个显眼的红屋顶。'
             '假如能钻到那么低的伞底下，我还想从小猫的位置往外瞧瞧，看看先瞧见的是门，还是那只搭在伞柄上的手。'
@@ -225,7 +267,7 @@ class DepthTests(unittest.IsolatedAsyncioTestCase):
                 transport.assert_awaited_once()
                 self.assertGreaterEqual(transport.await_args.kwargs['max_tokens'], 2000)
                 prompt = transport.await_args.args[0][-1]['content']
-                self.assertIn('550～700字', prompt)
+                self.assertIn('650～700字', prompt)
                 self.assertNotIn('直接接一句', prompt)
                 text = SocialBot.__new__(SocialBot)._render_comment_text(
                     self.item, {'comment_strategy':'ai'}, [], a)
@@ -234,6 +276,21 @@ class DepthTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(video_quality.supported(text,a,video_quality.evidence(self.item,a,700)))
             ai.chat.assert_awaited_once()
             ai.chat_for_step.assert_awaited_once()
+
+            # A grounded but short draft can use the one existing rewrite.
+            short = _LONG[:_LONG.index('。')+1]
+            ai.chat.return_value = json.dumps({'comment':short})
+            for retry, expected in ((draft, draft), (short, '')):
+                ai.chat.reset_mock()
+                ai.chat_for_step.reset_mock()
+                ai.chat_for_step.return_value = retry
+                rule = {'media_understanding':{'combine_ai_tasks':True}}
+                result = await analyzer.analyze(SimpleNamespace(), self.item, rule)
+                ai.chat.assert_awaited_once()
+                ai.chat_for_step.assert_awaited_once()
+                prompt = ai.chat_for_step.await_args.args[0][-1]['content']
+                self.assertIn('最低455字', prompt)
+                self.assertEqual(result.comment_draft, expected)
 
 
 class ReviewTests(unittest.TestCase):

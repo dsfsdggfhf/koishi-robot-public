@@ -24,7 +24,7 @@ _STORY = re.compile(r'剧情|故事|手书|手描|剧场|漫画|访谈|考据|�
 _COMEDY = re.compile(r'搞笑|整活|玩梗|沙雕|喜剧|抽象|段子|反转|鬼畜|笑点|meme', re.I)
 _STILL = re.compile(r'单图|静图|静态展示|一图流|壁纸展示|静止画展示')
 _TOPICS = {
-    'comedy':'抓最意外的反差，顺着笑点接一句，别解释梗或逐项报画面。',
+    'comedy':'抓最意外的反差，顺着笑点聊，别解释梗或逐项报画面。',
     'game':'围绕操作、走位或选择及可见结果展开，别凭空报难度、数值和通关。',
     'tech':'从演示里能核对的操作、效果和用途聊起，不补参数、跑分或未展示的步骤。',
     'music':'有歌词就选一句意思或画面呼应。没有歌词就谈可见演奏动作或画面，不猜听感。',
@@ -34,15 +34,22 @@ _TOPICS = {
     'other':'从能指得出来的细节聊起，有相关变化就说说自己的反应，别概括整片。',
 }
 
-# Upper bounds are hard limits. Lower bounds are writing targets, never a
-# reason to pad, reroll, or reject a grounded short response.
-BRIEF = (80, 150)
-DAILY = (150, 300)
-ART = (300, 450)
-STORY = (400, 550)
-TECHNICAL = (450, 600)
-DEEP = (550, 700)
-COMMENT_TARGETS = {hi: lo for lo, hi in (BRIEF, DAILY, ART, STORY, TECHNICAL, DEEP)}
+# Long reviews use the original writing targets. The historical acceptance
+# threshold is deliberately lower, so a complete thought need not be padded.
+BRIEF = (70, 150)
+DAILY = (500, 550)
+VISUAL = (600, 650)
+DEEP = (650, 700)
+COMMENT_TARGETS = {hi: lo for lo, hi in (BRIEF, DAILY, VISUAL, DEEP)}
+
+
+def minimum_body_length(limit):
+    """Custom short requests and sparse observations have no long-review floor."""
+    return limit * 65 // 100 if limit in COMMENT_TARGETS and limit >= DAILY[1] else 0
+
+
+def body_length(text):
+    return len(re.sub(r'\[[^]\n]{1,64}\]|\s+', '', text or ''))
 
 
 def _topic(title, tags):
@@ -86,25 +93,18 @@ def _comment_ceiling(topic, duration, frames, transcripts, analysis):
         return 0
     if frames < 2 or (frames < 4 and words < 80):
         return 100
-    if topic == 'comedy' or 0 < duration <= 30:
+    if frames < 4 or 0 < duration <= 30:
         return BRIEF[1]
 
-    coverage = _speech_coverage(transcripts)
-    changes, shared = visual_depth(analysis)
-    # A long runtime, track fingerprint or a large pile of similar frames
-    # cannot by itself support a long comment.
-    rich = (coverage >= 500 or (changes >= 3 and (coverage >= 220 or shared >= 2))
-            or (frames >= 16 and changes >= 5))
-    if frames >= 12 and rich and (duration >= 300 or (topic == 'story' and duration >= 90)):
-        return DEEP[1]
-    if topic in ('story', 'game', 'tech'):
-        if frames >= 8 and (coverage >= 120 or changes >= 2 or shared >= 1):
-            return STORY[1] if topic == 'story' else TECHNICAL[1]
-    if topic in ('art', 'music', 'dance') and frames >= 4 and (coverage >= 60 or changes >= 2 or shared):
-        return ART[1]
-    if frames < 4 or (not changes and coverage < 24 and
-                      len((analysis.vision_text + analysis.premium_vision_text).strip()) < 40):
+    # Verify there is enough to discuss before considering genre or duration.
+    # Repeated frames, song metadata and looping subtitles do not count.
+    changes, _ = visual_depth(analysis)
+    if changes < 2 and _speech_coverage(transcripts) < 60:
         return BRIEF[1]
+    if duration >= 20 * 60 or topic == 'game':
+        return DEEP[1]
+    if duration >= 8 * 60 or topic in ('dance', 'story', 'art', 'tech'):
+        return VISUAL[1]
     return DAILY[1]
 
 
@@ -310,7 +310,7 @@ class Evidence:
                '竖排标题、封面字样和数字也要核实。读法不一、字形模糊时省略原文和数值，'
                '只说能看清的变化。区分投稿标题和画面文字，直接引语必须逐字对应，转述不用引号。'
                '只写同一片段能对上的人物、动作、道具和提示。不凭交易情节猜货币、数量，不把不同游戏的提示拼起来。'
-               '静态作品可以就一个小地方说说偏爱，别编动作。笑点落地就停，不再补一句这个转折很妙。'
+               '静态作品可以就一个小地方说说偏爱，别编动作。别用“这个转折很妙”之类的空话收尾。'
                '不要罗列配色服装，不套用“一下、紧接着、突然、像是”的流水账，省略口癖、歌词和抽样序号。'
                '抽样解读会看错，重复的解读不等于事实。谁做的必须有同场依据，无把握时只讲道具或操作。']
         if self.frames<2:rules.append('缺连续画面，只谈有依据的文字，不推断动作、先后、运镜、结尾。')

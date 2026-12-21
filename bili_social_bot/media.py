@@ -1074,13 +1074,20 @@ class MediaAnalyzer:
         # merely for its length, or publish a metadata template after a role veto.
         if want_comment and analysis.comment_draft:
             first = video_quality.prepare_draft(analysis.comment_draft, analysis, ev, item, rule.get('_recent_comment_marks', ()))
-            if not _comment_quality(first, analysis, ev.limit):
+            verdict = _comment_quality(first, analysis, ev.limit)
+            if not verdict:
                 first = ""
                 if self.ai.available() and not ai_throttle:
                     try:
+                        repair = "不点名、不抄字、不写具体数字，不猜交换物或金额，别把不同片段拼成一件事。"
+                        if video_quality.minimum_body_length(ev.limit):
+                            repair += (f"上次未通过检查（{verdict.reason}）。请按完整长评重写，"
+                                       "在已有材料里找不同的细节展开，每段都写出新的观察和自己的反应。")
+                        else:
+                            repair += "挑一次动作造成的意外结果或人物反应来接梗，别列颜色和服装。"
                         retry = await self.ai.generate_comment(
                             item.title, compact_evidence,
-                            style=cfg["comment_style"]+"不点名、不抄字、不写具体数字，不猜交换物或金额，别把不同片段拼成一件事。挑一次动作造成的意外结果或人物反应来接梗，别列颜色和服装。",
+                            style=cfg["comment_style"] + repair,
                             max_len=ev.limit,persona_prompt=pp,knowledge_text=kt)
                         retry = video_quality.prepare_draft(retry or "", analysis, ev, item, rule.get('_recent_comment_marks', ()))
                         if _comment_quality(retry,analysis,ev.limit):
@@ -3284,7 +3291,8 @@ def _analysis_cache_key(item: VideoItem, cfg: dict[str, Any], text_model: str, v
                         persona_prompt: str = "", knowledge_text: str = "") -> str:
     relevant = {
         "evidence_version": 6,
-        "comment_voice": 3 if cfg.get("generate_comment") else 2,
+        "comment_voice": (4 if int(cfg.get("comment_max_length") or 120) > 260 else 3)
+                         if cfg.get("generate_comment") else 2,
         "screen_ocr": bool(cfg.get("screen_ocr", True)),
         "focus_seconds": cfg.get("focus_seconds"),
         "ffmpeg_available": bool(_find_tool("ffmpeg", str(cfg.get("ffmpeg_path") or ""))),
@@ -3595,6 +3603,9 @@ def _comment_quality(comment: str, analysis: MediaAnalysis, max_len: int = 220) 
         return _QualityVerdict(False, "含模板空话")
     if scene_checks.only_appearance(text,analysis):
         return _QualityVerdict(False, "只罗列外观，漏掉已有的动作变化")
+    floor = video_quality.minimum_body_length(max_len)
+    if floor and (size := video_quality.body_length(text)) < floor:
+        return _QualityVerdict(False, f"有效正文仅{size}字，最低{floor}字")
     from .safety import substantive_comment
     hits = video_quality.detail_hits(text, analysis)
     if len(text) > max_len or not substantive_comment(text, hits):

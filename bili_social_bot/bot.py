@@ -3319,7 +3319,8 @@ class SocialBot:
             if ok and analysis is not None and analysis.comment_limit:
                 ev = video_quality.evidence(item,analysis,analysis.comment_limit)
                 final_frames = ev.frames
-                if not video_quality.supported(safe_text,analysis,ev) or len(safe_text)>ev.limit:
+                if (not video_quality.supported(safe_text, analysis, ev) or len(safe_text) > ev.limit
+                        or video_quality.body_length(safe_text) < video_quality.minimum_body_length(ev.limit)):
                     ok,reason=False,"内容超出本次取得的素材或篇幅"
             if ok and video_quality.repeated(safe_text,self.state.data.get("history",[])):
                 ok,reason=False,"近期已发过相近的评论或相同开头"
@@ -3940,6 +3941,8 @@ class SocialBot:
             text=self._format_template(random.choice(templates),item,analysis)
         text = self._postprocess_comment_text(text, is_ai=is_ai)
         text = self._trim_comment_for_budget(text)
+        if is_ai and video_quality.body_length(text) < video_quality.minimum_body_length(ev.limit):
+            return ""
         return text
 
     async def _like_and_favorite(self, item: VideoItem, rule: dict[str, Any], analysis: MediaAnalysis | None = None) -> None:
