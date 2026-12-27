@@ -1811,7 +1811,7 @@ class InteractiveChatBot:
 
         text = str(text or "").strip()
 
-        if not text or len(text) > 500 or is_rule_override(text) or not self._is_command_admin(sender_uid):
+        if not text or len(text) > 500 or is_rule_override(text):
 
             return False
 
@@ -1825,6 +1825,18 @@ class InteractiveChatBot:
 
         if not case:
 
+            return False
+
+        from .character_samples import correction_frames, queue_correction
+        if not self._is_command_admin(sender_uid):
+            if (source == 'comment-notice' and sender_uid and not self._uid_blocked(sender_uid)
+                    and cfg.get('auto_learn_character_corrections', True)
+                    and cfg.get('remember_sample_images', True)
+                    and (cfg.get('sample_images') or {}).get('enabled', True)):
+                try:
+                    queue_correction(video_id, case.correct, case.wrong, self.media.character_recognizer.aliases())
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    pass
             return False
 
         learned_any = False
@@ -1853,6 +1865,11 @@ class InteractiveChatBot:
 
             try:
 
+                if not image_paths:
+                    image_paths = correction_frames(video_id, case.correct, case.wrong,
+                                                     self.media.character_recognizer.aliases(), trusted=True)
+                    if not image_paths:
+                        return learned_any
                 added = remember_correction_sample_images(
 
                     correct=case.correct,

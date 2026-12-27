@@ -238,3 +238,68 @@ def format_sample_match_hint(matches: list[dict[str, Any]]) -> str:
         else:
             lines.append(f"- 相似样本曾被纠正为『{correct}』，不是『{wrong}』；来源 {vid or source or '未知'}；相似距离 {dist}。")
     return "\n".join(lines)
+
+
+def correction_frames(video_id, correct, wrong, aliases, *, trusted=False):
+    """Select only frames backing a specific correction, not every person in a video."""
+    import json
+    import re
+    from .role_names import canonical_role, role_alias_map
+    if not re.fullmatch(r'BV[A-Za-z0-9]{10}', video_id):
+        return []
+    mapping = role_alias_map(aliases)
+    target, rejected = (canonical_role(n, mapping) for n in (correct, wrong))
+    if not target or not rejected or target == rejected:
+        return []
+    root = resolve_path("data/media").resolve()
+    folder = root / video_id
+    if not folder.is_dir() or folder.resolve() != folder:
+        return []
+    selected = []
+    for file in sorted(folder.glob("analysis_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:3]:
+        if file.resolve() != file or file.stat().st_size > 4_000_000:
+            continue
+        a = json.loads(file.read_bytes()).get('analysis') or {}
+        identity = a.get('role_identity') or {}
+        if a.get('bvid') != video_id or (not trusted and rejected not in identity.get('confirmed', [])):
+            continue
+        evidence = identity.get('evidence') or {}
+        for f in evidence.get('local_frames', [])[:16]:
+            scores = {h['name']: h['score'] for h in f.get('candidates', []) if h.get('name')
+                      and h.get('reason') in ('counted_primary', 'secondary_candidate')}
+            if scores.get(target, 0) < .95 or scores.get(rejected, 0) >= .60:
+                continue
+            p = Path(f['image'])
+            if not p.is_absolute():
+                p = resolve_path(str(p))
+            if (p.parent != folder / 'frames' or not re.fullmatch(r'frame_\d{3,5}\.jpg', p.name)
+                    or not p.is_file() or p.resolve() != p or p.stat().st_size > 8000000):
+                continue
+            selected.append((scores[target], p))
+        break
+    return list(dict.fromkeys(p for _, p in sorted(selected, reverse=True)))[:3]
+
+
+def queue_correction(video_id, correct, wrong, aliases):
+    """Keep untrusted corrections outside all retrieval paths. No user text or IDs."""
+    from .role_names import canonical_role, role_alias_map
+    paths = correction_frames(video_id, correct, wrong, aliases)
+    if len(paths) < 2:
+        return False
+    mapping = role_alias_map(aliases)
+    target, rejected = (canonical_role(n, mapping) for n in (correct, wrong))
+    db = 'data/role_review_pending.json'
+    data = load_json(db, {'entries': []})
+    rows = data['entries']
+    if any(r['video_id'] == video_id for r in rows):
+        return False
+    samples = []
+    for p in paths:
+        hashes = _image_hashes(p)
+        if hashes and hashes['dhash'] not in ('0' * 16, 'f' * 16):
+            samples.append(dict(frame=p.name, **hashes))
+    if len({r['dhash'] for r in samples}) < 2:
+        return False
+    rows.append(dict(video_id=video_id, correct=target, wrong=rejected, samples=samples))
+    save_json_atomic(db, {'entries': rows[-250:]})
+    return True

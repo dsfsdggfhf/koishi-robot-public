@@ -27,6 +27,7 @@ from .bili_client import BiliClient, VideoItem
 from .character_recognition import LocalCharacterRecognizer
 from .character_samples import format_sample_match_hint, match_character_samples
 from .constants import *
+from . import role_review
 from .role_identity import (parse_frame_roles, additional_roles, make_identity,
     identity_context, apply_identity, output_role_conflict, role_candidate_metadata, verification_images,
     role_policy, local_frame_candidates, single_image_role, cached_identity, reconcile_roles)
@@ -1370,6 +1371,9 @@ class MediaAnalyzer:
                     try:
                         resolved = reconcile_roles(previous, identity['evidence'], cached.metadata_text,
                                                    cached.vision_text, verified)
+                        if (role_cfg or {}).get('local_role_review', True):
+                            resolved = role_review.review(resolved, identity['evidence'], cached.metadata_text,
+                                                          cached.vision_text, verified, aliases)
                     except (KeyError, TypeError, ValueError, AttributeError):
                         resolved = previous
                     if resolved != previous:
@@ -1899,6 +1903,28 @@ class MediaAnalyzer:
                 best_n = sum(votes.get(name, 0) + local_votes.get(name, 0) for name in confirmed)
         resolved = reconcile_roles(confirmed, {**evidence, 'visual_votes': votes,
             'coobserved_pairs': coobserved}, analysis.metadata_text, analysis.vision_text, premium_name)
+        if cfg.get('local_role_review', True):
+            from .game_guard import gate
+            try:
+                reviewed = role_review.review(resolved, evidence, analysis.metadata_text,
+                                              analysis.vision_text, premium_name, aliases)
+                if (cfg.get('extra_role_frames', True) and not gate.busy()
+                        and role_review.needs_review(reviewed, evidence)):
+                    def run_extra():
+                        with _borrow_wd_tagger() as local:
+                            if not local or not local.available():
+                                return []
+                            return role_review.supplement(analysis.image_paths, evidence, local, alias_map,
+                                                          min_score, gate.busy)
+                    extra = await asyncio.to_thread(run_extra)
+                    if extra:
+                        evidence['review_frames'] = extra
+                        analysis.notes.append(f'角色本地复核：{len(extra)} 次补帧及局部识别')
+                        reviewed = role_review.review(resolved, evidence, analysis.metadata_text,
+                                                      analysis.vision_text, premium_name, aliases)
+                resolved = reviewed
+            except Exception as exc:
+                analysis.notes.append(f'角色本地复核跳过：{type(exc).__name__}')
         if resolved != confirmed:
             conflict = "综合逐帧置信度、本地首选及同框证据后调整"
             confirmed = resolved
