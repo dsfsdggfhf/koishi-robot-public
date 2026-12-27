@@ -77,15 +77,34 @@ class Scratch:
             return
 
 
+def _mark_use(task):
+    # Cache hits may read only JSON. Record them without refreshing the analysis TTL.
+    if not re.fullmatch(r'BV[A-Za-z0-9]{10}', task.bvid):
+        return
+    parent = task.base / task.bvid
+    try:
+        if not parent.is_dir() or parent.resolve(strict=True) != parent:
+            return
+        marker = parent / '.media-use'
+        if not marker.exists():
+            marker.touch(exist_ok=False)
+        elif _regular(marker) and not marker.stat().st_size:
+            os.utime(marker, None)
+    except (OSError, RuntimeError, NotImplementedError):
+        pass
+
+
 @contextmanager
 def analysis_job(root,bvid):
     task=Scratch(root,bvid)
+    _mark_use(task)
     token=_current.set(task)
     try:
         yield task
     finally:
         _current.reset(token)
         task.finish()
+        _mark_use(task)
 
 
 def folder(root,bvid):

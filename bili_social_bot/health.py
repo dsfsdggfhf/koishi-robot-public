@@ -38,6 +38,7 @@ class HealthMonitor:
         self._err_streak: dict[str, int] = {}
         self.notify_after = max(1, int(self.hc.get("notify_after_consecutive") or 2))
         self._operations_day = ""
+        self._media_day = ""
 
     def log(self, message: str, level: str = "INFO") -> None:
         append_log(self.config.log_file, message, level)
@@ -163,9 +164,26 @@ class HealthMonitor:
             try:
                 await game_gate.wait(self.log)
                 await self.check_once()
+                await self._expire_media()
             except Exception as exc:
                 self.log(f"健康检查异常：{exc}", "ERROR")
             await asyncio.sleep(self.interval)
+
+    async def _expire_media(self) -> None:
+        """Keep disk maintenance out of the network checks and the status page."""
+        today = time.strftime("%Y-%m-%d")
+        if self._media_day == today or game_gate.busy():
+            return
+        from .media_retention import prune_media
+        try:
+            result = await asyncio.to_thread(prune_media, self.config.data, delete=True, busy=game_gate.busy)
+            if not result["paused"]:
+                self._media_day = today
+            self.log(f"媒体缓存清理：删除 {result['deleted_files']} 个，"
+                     f"释放 {result['deleted_bytes'] / 2**20:.1f} MiB，"
+                     f"跳过 {result['skipped']} 个，异常 {result['errors']} 个，暂停 {result['paused']}")
+        except Exception as exc:
+            self.log(f"媒体维护跳过：{type(exc).__name__}", "WARN")
 
     @staticmethod
     def _is_rate_limited(exc: Exception) -> bool:
@@ -196,18 +214,11 @@ class HealthMonitor:
         # All local maintenance is offline. It cannot call B站 or a model and
         # never writes private-message text into the status page or review file.
         try:
-            from .operations import (media_cleanup,
-                                     operational_alerts, quality_review, rotate_log,
+            from .operations import (operational_alerts, quality_review, rotate_log,
                                      status_snapshot, write_status_page)
 
             today = time.strftime("%Y-%m-%d")
             if self._operations_day != today:
-                media_cfg = self.config.data.get("media_understanding") or {}
-                media_dir = resolve_path(media_cfg.get("cache_dir") or "data/media")
-                cleaned = await asyncio.to_thread(media_cleanup, media_dir, delete=True)
-                if cleaned["deleted_files"]:
-                    self.log(f"历史音频清理：{cleaned['deleted_files']} 个，"
-                             f"{cleaned['deleted_bytes'] / 2**30:.2f} GB")
                 log_result = await asyncio.to_thread(rotate_log, resolve_path(self.config.log_file))
                 if log_result["rotated"] or log_result["expired_deleted"]:
                     self.log(f"日志保留：轮转 {log_result['rotated']} 个，"
