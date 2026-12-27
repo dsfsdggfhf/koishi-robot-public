@@ -29,7 +29,7 @@ from .character_samples import format_sample_match_hint, match_character_samples
 from .constants import *
 from .role_identity import (parse_frame_roles, additional_roles, make_identity,
     identity_context, apply_identity, output_role_conflict, role_candidate_metadata, verification_images,
-    role_policy, local_frame_candidates, single_image_role, cached_identity)
+    role_policy, local_frame_candidates, single_image_role, cached_identity, reconcile_roles)
 from .role_names import canonical_role, role_alias_map
 
 
@@ -1363,6 +1363,24 @@ class MediaAnalyzer:
             if identity or (role_cfg and role_cfg.get("character_vote_enabled", True) and existing_images):
                 identity = cached_identity(identity, self.character_recognizer.aliases(),
                     cached.vision_text + "\n" + cached.premium_vision_text, role_cfg)
+                if identity.get('source') == 'multi-frame-and-local-votes' and identity.get('evidence'):
+                    aliases = self.character_recognizer.aliases()
+                    verified = _premium_confirmed_role(cached.role_verify_text, role_alias_map(aliases))
+                    previous = identity['confirmed']
+                    try:
+                        resolved = reconcile_roles(previous, identity['evidence'], cached.metadata_text,
+                                                   cached.vision_text, verified)
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        resolved = previous
+                    if resolved != previous:
+                        cached.vision_text = re.sub(r'^【角色识别·未确认[^\n]*\n*|^【角色识别】[^\n]*',
+                                                    '', cached.vision_text, flags=re.M)
+                        identity.update(make_identity(resolved, aliases,
+                            cached.vision_text + '\n' + cached.premium_vision_text + '\n' + ' '.join(previous),
+                            previous + identity['uncertain'], source='cached-evidence-review'))
+                        cached.vision_text += '\n\n【角色识别】' + '、'.join(identity['confirmed'])
+                        if set(previous) - set(resolved):
+                            cached.summary = cached.comment_draft = cached.share_reason = ''
                 apply_identity(cached, identity)
                 if identity.get("source") == "cached-policy-needs-verification":
                     cached.notes.append("角色缓存策略已变化或旧证据不完整：身份暂列待核验；复用已有分析，不增加识图调用")
@@ -1879,6 +1897,14 @@ class MediaAnalyzer:
             if len(confirmed) > 1:
                 best_src = "；".join(f"{name}:视觉{votes.get(name, 0)}+本地{local_votes.get(name, 0)}" for name in confirmed)
                 best_n = sum(votes.get(name, 0) + local_votes.get(name, 0) for name in confirmed)
+        resolved = reconcile_roles(confirmed, {**evidence, 'visual_votes': votes,
+            'coobserved_pairs': coobserved}, analysis.metadata_text, analysis.vision_text, premium_name)
+        if resolved != confirmed:
+            conflict = "综合逐帧置信度、本地首选及同框证据后调整"
+            confirmed = resolved
+            best = "、".join(confirmed)
+            best_src = "多路证据复核"
+            best_n = sum(votes.get(n, 0) + local_votes.get(n, 0) for n in confirmed)
         identity = make_identity(confirmed, self.character_recognizer.aliases(),
             analysis.vision_text + "\n" + analysis.premium_vision_text,
             uncertain=list(dict.fromkeys(declared + list(votes) + local_candidates + ([premium_name] if premium_name else []))),

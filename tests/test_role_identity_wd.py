@@ -14,7 +14,7 @@ from bili_social_bot.character_recognition import LocalCharacterRecognizer
 from bili_social_bot.role_names import canonical_role, role_alias_map
 from bili_social_bot.role_identity import (
     additional_roles, cached_identity, identity_context, local_frame_candidates,
-    make_identity, output_role_conflict, parse_frame_roles, role_policy,
+    make_identity, output_role_conflict, parse_frame_roles, role_policy, reconcile_roles,
 )
 
 
@@ -352,6 +352,60 @@ class CacheAndIntegrationTests(unittest.TestCase):
                'output_role_conflict': output_role_conflict}
         exec(compile(ast.Module([gate], []), '<actual final gate>', 'exec'), env)
         self.assertFalse(env['ok'])
+
+
+class EvidenceReviewTests(unittest.TestCase):
+    def evidence(self, name, other, count=5):
+        return {
+            'local_frames': [{'image': str(i), 'candidates': [
+                {'name': name, 'score': .98, 'reason': 'counted_primary'}]}
+                for i in range(count)],
+            'visual_frames': [{'roles': [{'name': n, 'confidence': '高'}]} for n in (name, other)],
+            'visual_votes': {name: 1, other: 1},
+        }
+
+    def test_visual_tie_and_independent_local_lead(self):
+        ev = self.evidence('博丽灵梦', '雾雨魔理沙')
+        self.assertEqual(reconcile_roles([], ev, '', ''), ['博丽灵梦'])
+        self.assertEqual(reconcile_roles([], ev, '', '', '雾雨魔理沙'), [])
+        ev['local_frames'] = [ev['local_frames'][0]] * 8
+        self.assertEqual(reconcile_roles([], ev, '标签：博丽灵梦', ''), [])
+
+    def test_no_metadata_only_or_opposing_high_consensus(self):
+        self.assertEqual(reconcile_roles([], {}, '标题：古明地觉', ''), [])
+        ev = self.evidence('古明地觉', '古明地恋')
+        ev['visual_frames'].append(ev['visual_frames'][1])
+        self.assertEqual(reconcile_roles([], ev, '标签：古明地觉', ''), [])
+
+    def test_sisters_and_shared_scene(self):
+        ev = self.evidence('古明地觉', '古明地恋')
+        args = (['古明地恋'], ev, '标签：古明地觉', '')
+        self.assertEqual(reconcile_roles(*args), ['古明地觉'])
+        self.assertEqual(reconcile_roles(*args, '古明地恋'), ['古明地恋'])
+        ev['coobserved_pairs'] = [('古明地恋', '古明地觉')]
+        self.assertEqual(reconcile_roles(*args), ['古明地恋'])
+
+    def test_toy_does_not_introduce_a_second_character(self):
+        ev = self.evidence('爱丽丝', '因幡帝')
+        names = ['爱丽丝', '因幡帝']
+        self.assertEqual(reconcile_roles(names, ev, '', '粉色兔子玩偶'), ['爱丽丝'])
+        self.assertEqual(reconcile_roles(names, ev, '标签：因幡帝', '兔子玩偶'), names)
+        self.assertEqual(reconcile_roles(names, ev, '', '两个人同框'), names)
+
+    def test_strong_repeated_local_evidence_with_only_medium_opposition(self):
+        ev = self.evidence('魂魄妖梦', '古明地恋', 6)
+        ev['visual_frames'] = [{'roles': [{'name': '古明地恋', 'confidence': '中'}]}]
+        ev['visual_votes'] = {'古明地恋': 1}
+        self.assertEqual(reconcile_roles([], ev, '', ''), [])
+        self.assertEqual(reconcile_roles([], ev, '', '背景出现 Myon 字样'), ['魂魄妖梦'])
+        ev['visual_frames'][0]['roles'][0]['confidence'] = '高'
+        self.assertEqual(reconcile_roles([], ev, '', '背景出现 Myon 字样'), [])
+
+    def test_secondary_needs_support_when_another_tag_matches(self):
+        ev = self.evidence('铃仙', '爱丽丝')
+        ev['local_frames'][0]['candidates'].append(
+            {'name': '纯狐', 'score': .99, 'reason': 'secondary_candidate'})
+        self.assertEqual(reconcile_roles(['铃仙', '爱丽丝'], ev, '标签：铃仙、纯狐', ''), ['铃仙'])
 
 
 if __name__ == '__main__':

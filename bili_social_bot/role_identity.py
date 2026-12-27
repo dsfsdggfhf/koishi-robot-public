@@ -218,6 +218,74 @@ def output_role_conflict(text: str, identity: object) -> bool:
     return False
 
 
+def reconcile_roles(confirmed, evidence, metadata, observations, verified=''):
+    """Resolve ties using independent evidence. Never turn a tag alone into a verdict."""
+    if not isinstance(evidence, dict) or not evidence.get('visual_frames'):
+        return confirmed
+    from collections import Counter
+    high, strong, primary = Counter(), Counter(), Counter()
+    support = set()
+    seen = set()
+    for frame in evidence.get('local_frames', []):
+        key = frame.get('image')
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        for hit in frame.get('candidates', []):
+            name, score = hit.get('name'), hit.get('score')
+            if not name or not isinstance(score, (float, int)) or not 0 <= score <= 1:
+                continue
+            if score >= .85:
+                support.add(name)
+            if hit.get('reason') == 'counted_primary':
+                primary[name] += 1
+                if score >= .94:
+                    strong[name] += 1
+    for frame in evidence['visual_frames']:
+        high.update({r['name'] for r in frame['roles'] if r['confidence'] == '高'})
+    if not strong:
+        return confirmed
+    labels = ' '.join(line for line in metadata.splitlines()[:8] if line.startswith(('标题：', '标签：')))
+    pairs = {frozenset(pair) for pair in evidence.get('coobserved_pairs', [])}
+    leader, count = strong.most_common(1)[0]
+    unique = all(n == leader or v < count for n, v in strong.items())
+    if not unique:
+        # A tie at the strong cutoff still needs a clear lead over all primary hits.
+        leaders = [n for n in strong if strong[n] == count and high[n] and n in labels
+                   and primary[n] >= 3 and primary[n] > sum(primary.values()) / 2]
+        if len(leaders) == 1:
+            leader, unique = leaders[0], True
+    if len(confirmed) > 1 and leader in confirmed and count >= 4:
+        # An object beside the main subject can be labelled as a second person.
+        toy = re.search(r'兔[子形]?.{0,3}(?:玩偶|布偶|毛绒)|毛绒兔', observations)
+        alternative = any(n in labels and n not in confirmed for n in support)
+        return [n for n in confirmed if n == leader or n in support or n in labels or n == verified
+                or not ((toy and n in ('因幡帝', '铃仙·优昙华院·因幡'))
+                        or (alternative and high[n] < 2))]
+    if not unique or (verified and verified != leader):
+        return confirmed
+    if confirmed:
+        # Strong cross-engine contradiction without a shared frame, e.g. similar siblings.
+        if (len(confirmed) == 1 and leader not in confirmed and count >= 4
+                and high[leader] and leader in labels and confirmed[0] not in labels
+                and not strong[confirmed[0]] and frozenset((leader, confirmed[0])) not in pairs):
+            return [leader]
+        return confirmed
+    if not evidence.get('visual_votes'):
+        return confirmed
+    opposed = any(n != leader and v >= 2 for n, v in high.items())
+    cross = high[leader] and (count >= 4 or (count >= 2 and leader in labels)
+                              or (count >= 1 and primary[leader] >= 3 and leader in labels))
+    # Repeated stills are correlated. Require a separate identifying cue.
+    cue = leader in labels or (leader == '魂魄妖梦' and
+        re.search(r'\bmyon\b|みょん|半灵|半霊', observations, re.I))
+    dominant = (cue and count >= 6 and count * 4 >= len(seen) * 3 and not high
+                and max(evidence['visual_votes'].values()) < 3)
+    if not opposed and (cross or dominant):
+        return [leader]
+    return confirmed
+
+
 def cached_identity(identity: object, aliases: dict, observations: str, cfg: dict | None = None) -> dict:
     """Upgrade locally; uncertain policy/evidence never forces new paid analysis."""
     old = identity if isinstance(identity, dict) else {}
