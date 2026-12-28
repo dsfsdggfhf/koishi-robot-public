@@ -1,10 +1,8 @@
 """Local scheduled check. Does not start the bot or send platform messages."""
 from __future__ import annotations
 
-import base64
 import json
 from pathlib import Path
-import subprocess
 import time
 
 from bili_social_bot.game_guard import detected
@@ -61,25 +59,39 @@ def update(root, now, notify):
     return current
 
 
-def balloon(message):
-    # All text comes from the fixed strings above and numeric counts.
-    code = """
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$n = New-Object System.Windows.Forms.NotifyIcon
-try {
-  $n.Icon = [System.Drawing.SystemIcons]::Information
-  $n.Visible = $true
-  $n.ShowBalloonTip(8000, 'Koishi', '""" + message.replace("'", "''") + """', [System.Windows.Forms.ToolTipIcon]::Warning)
-  Start-Sleep -Seconds 10
-} finally { $n.Dispose() }
-"""
+def _notify(shell, constants, message):
+    """Submit a native tray notification and keep its owner alive while displayed."""
+    title = "Koishi"
+    icon = shell.LoadIcon(0, constants.IDI_INFORMATION)
+    hwnd = shell.CreateWindow("STATIC", title, 0, 0, 0, 0, 0, 0, 0, 0, None)
+    key = (hwnd, 1)
     try:
-        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
-                                 '-EncodedCommand', base64.b64encode(code.encode('utf-16-le')).decode()],
-                                creationflags=subprocess.CREATE_NO_WINDOW, timeout=25, capture_output=True)
-        return result.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
+        shell.Shell_NotifyIcon(shell.NIM_ADD, (*key, shell.NIF_ICON | shell.NIF_TIP, 0, icon, title))
+        try:
+            shell.Shell_NotifyIcon(shell.NIM_MODIFY, (
+                *key, shell.NIF_INFO, 0, icon, title, message[:250], 8000, title, shell.NIIF_WARNING,
+            ))
+            for _ in range(100):
+                if shell.PumpWaitingMessages():
+                    break
+                time.sleep(0.1)
+            return True
+        finally:
+            shell.Shell_NotifyIcon(shell.NIM_DELETE, key)
+    finally:
+        shell.DestroyWindow(hwnd)
+
+
+def balloon(message):
+    try:
+        import win32con
+        import win32gui
+    except ImportError:
+        return False
+    try:
+        return _notify(win32gui, win32con, message)
+    except (OSError, win32gui.error, ValueError, TypeError):
+        # A failed submission must not consume the notification cooldown.
         return False
 
 

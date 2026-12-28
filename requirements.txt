@@ -1,6 +1,7 @@
 bilibili-api-python>=17.1.4
 httpx>=0.24.0
 qrcode[pil]>=7.4.2
+pywin32>=306; sys_platform == "win32"
 
 # Optional media understanding extras:
 # - vision model APIs use the existing httpx client; no extra Python package needed

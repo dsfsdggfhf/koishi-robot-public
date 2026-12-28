@@ -12,6 +12,27 @@ from bili_social_bot.utils import save_json_atomic
 
 
 class DesktopProtection(unittest.TestCase):
+    def test_shell_notification_uses_literal_text(self):
+        shell = Mock(NIM_ADD=0, NIM_MODIFY=1, NIM_DELETE=2, NIF_ICON=2, NIF_TIP=4,
+                     NIF_INFO=16, NIIF_WARNING=2)
+        shell.CreateWindow.return_value = 12
+        shell.PumpWaitingMessages.return_value = 1
+        with patch('subprocess.Popen', side_effect=AssertionError('unexpected subprocess')):
+            self.assertTrue(watch._notify(shell, Mock(), "通知 '测试'"))
+        calls = shell.Shell_NotifyIcon.call_args_list
+        self.assertEqual([c.args[0] for c in calls], [0, 1, 2])
+        self.assertEqual(calls[1].args[1][6], "通知 '测试'")
+        shell.DestroyWindow.assert_called_once_with(12)
+
+    def test_failed_notification_releases_window(self):
+        shell = Mock(NIM_ADD=0, NIM_MODIFY=1, NIM_DELETE=2, NIF_ICON=2, NIF_TIP=4)
+        shell.CreateWindow.return_value = 12
+        shell.Shell_NotifyIcon.side_effect = [None, OSError(), None]
+        with self.assertRaises(OSError):
+            watch._notify(shell, Mock(), '警告')
+        shell.Shell_NotifyIcon.assert_called_with(2, (12, 1))
+        shell.DestroyWindow.assert_called_once_with(12)
+
     def test_game_names(self):
         for name in ("HELLDIVERS2.exe", "dontstarve_steam_x64.exe", "th11.exe", "Game-Win64-Shipping.exe"):
             self.assertTrue(game.is_game(name))
